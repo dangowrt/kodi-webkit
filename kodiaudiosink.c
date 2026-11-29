@@ -508,12 +508,18 @@ static void set_paused(GstKodiAudioSink *self, guint32 paused)
 
 static void gst_kodi_audio_sink_pause(GstAudioSink *sink)
 {
-    set_paused(GST_KODI_AUDIO_SINK(sink), 1);
+    GstKodiAudioSink *self = GST_KODI_AUDIO_SINK(sink);
+
+    set_paused(self, 1);
+    eventfd_signal(self->wake_fd);
 }
 
 static void gst_kodi_audio_sink_resume(GstAudioSink *sink)
 {
-    set_paused(GST_KODI_AUDIO_SINK(sink), 0);
+    GstKodiAudioSink *self = GST_KODI_AUDIO_SINK(sink);
+
+    eventfd_drain(self->wake_fd);
+    set_paused(self, 0);
 }
 
 static GstBuffer *gst_kodi_audio_sink_payload(GstAudioBaseSink *sink,
