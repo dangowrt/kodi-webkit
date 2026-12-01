@@ -24,9 +24,11 @@ typedef struct {
     guint badfilter;
 } FilterStats;
 
+typedef void (*FilterProgress)(guint done, guint total, gpointer data);
+
 /* Adblock Plus filter syntax to a WebKit content blocker JSON array */
 GString *filter_convert(const char *text, gsize len, guint *rule_count,
-                        FilterStats *stats);
+                        FilterStats *stats, FilterProgress progress, gpointer data);
 
 char *filter_stats_format(const FilterStats *stats);
 

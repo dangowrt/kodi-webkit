@@ -3,8 +3,10 @@
  * Copyright (C) 2026 Daniel Golle <daniel@makrotopia.org>
  *
  * Compile a filter list in Adblock Plus syntax, read from stdin, into the
- * content filter store STORE, unless the store holds it already, and print
- * the identifier it is stored under.
+ * content filter store STORE, unless the store holds it already. Prints
+ * "progress STAGE DONE TOTAL" lines while converting and compiling, the
+ * stage being convert or compile, and then "id ID", the identifier the
+ * list is stored under.
  *
  * usage: kodi-webview-filter STORE
  */
@@ -23,13 +25,72 @@
 
 #include "filter-convert.h"
 
+#define PERMILLE 1000
+
 typedef struct {
     WebKitUserContentFilterStore *store;
     GMainLoop *loop;
     GBytes *json;
     char *id;
     int status;
+    guint convert_permille;
+    guint compile_permille;
 } FilterJob;
+
+static void progress_report(const char *stage, guint *last, guint64 done, guint64 total)
+{
+    guint permille;
+
+    if (!total || done > total || total > G_MAXUINT32)
+        return;
+    permille = done * PERMILLE / total;
+    if (permille == *last)
+        return;
+    *last = permille;
+    printf("progress %s %" G_GUINT64_FORMAT " %" G_GUINT64_FORMAT "\n", stage, done, total);
+    fflush(stdout);
+}
+
+static void convert_progress(guint done, guint total, gpointer data)
+{
+    FilterJob *job = data;
+
+    progress_report("convert", &job->convert_permille, done, total);
+}
+
+static guint64 value_count(const GValue *value)
+{
+    if (G_VALUE_HOLDS_UINT(value))
+        return g_value_get_uint(value);
+    if (G_VALUE_HOLDS_UINT64(value))
+        return g_value_get_uint64(value);
+    return 0;
+}
+
+static void compile_progress(GClosure *closure, GValue *ret, guint n_params,
+                             const GValue *params, gpointer hint, gpointer marshal_data)
+{
+    FilterJob *job = closure->data;
+
+    (void)ret;
+    (void)hint;
+    (void)marshal_data;
+    if (n_params == 4)
+        progress_report("compile", &job->compile_permille, value_count(&params[2]),
+                        value_count(&params[3]));
+}
+
+/* a WebKit without the compile-progress signal compiles without reports */
+static void compile_progress_watch(FilterJob *job)
+{
+    GClosure *closure;
+
+    if (!g_signal_lookup("compile-progress", WEBKIT_TYPE_USER_CONTENT_FILTER_STORE))
+        return;
+    closure = g_closure_new_simple(sizeof(GClosure), job);
+    g_closure_set_marshal(closure, compile_progress);
+    g_signal_connect_closure(job->store, "compile-progress", closure, FALSE);
+}
 
 static void job_saved(GObject *source, GAsyncResult *res, gpointer data)
 {
@@ -94,7 +155,7 @@ static GBytes *stdin_read(void)
     return g_byte_array_free_to_bytes(buf);
 }
 
-static GBytes *list_convert(GBytes *list)
+static GBytes *list_convert(GBytes *list, FilterJob *job)
 {
     FilterStats stats;
     const char *text;
@@ -109,7 +170,7 @@ static GBytes *list_convert(GBytes *list)
         return NULL;
     }
 
-    json = filter_convert(text, len, &count, &stats);
+    json = filter_convert(text, len, &count, &stats, convert_progress, job);
     line = filter_stats_format(&stats);
     fprintf(stderr, "%u rules: %s\n", count, line);
     g_free(line);
@@ -125,7 +186,7 @@ static GBytes *list_convert(GBytes *list)
 
 int main(int argc, char **argv)
 {
-    FilterJob job = { NULL, NULL, NULL, NULL, 1 };
+    FilterJob job = { NULL, NULL, NULL, NULL, 1, G_MAXUINT, G_MAXUINT };
     struct rlimit nice_limit = { 0, 0 };
     struct sched_param param = { 0 };
     GBytes *list;
@@ -153,7 +214,7 @@ int main(int argc, char **argv)
     if (!list)
         return 1;
 
-    job.json = list_convert(list);
+    job.json = list_convert(list, &job);
     g_bytes_unref(list);
     if (!job.json)
         return 1;
@@ -161,12 +222,13 @@ int main(int argc, char **argv)
     job.id = g_compute_checksum_for_bytes(G_CHECKSUM_SHA256, job.json);
     job.loop = g_main_loop_new(NULL, FALSE);
     job.store = webkit_user_content_filter_store_new(argv[1]);
+    compile_progress_watch(&job);
 
     webkit_user_content_filter_store_load(job.store, job.id, NULL, job_loaded, &job);
     g_main_loop_run(job.loop);
 
     if (!job.status)
-        printf("%s\n", job.id);
+        printf("id %s\n", job.id);
 
     g_object_unref(job.store);
     g_main_loop_unref(job.loop);

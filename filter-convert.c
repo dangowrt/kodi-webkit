@@ -962,11 +962,13 @@ static GString *rules_serialise(ConvertState *state, guint *rule_count)
     return json;
 }
 
-GString *filter_convert(const char *text, gsize len, guint *rule_count, FilterStats *stats)
+GString *filter_convert(const char *text, gsize len, guint *rule_count, FilterStats *stats,
+                        FilterProgress progress, gpointer data)
 {
     ConvertState state;
     GString *json;
     char **lines;
+    guint count;
     char *copy;
     guint i;
 
@@ -977,13 +979,17 @@ GString *filter_convert(const char *text, gsize len, guint *rule_count, FilterSt
     g_free(copy);
     for (i = 0; lines[i]; i++)
         g_strstrip(lines[i]);
+    count = i;
 
     for (i = 0; lines[i]; i++)
         if (badfilter_marked(lines[i]))
             g_hash_table_add(state.badfilters, badfilter_key(lines[i]));
 
-    for (i = 0; lines[i]; i++)
+    for (i = 0; lines[i]; i++) {
         line_classify(&state, lines[i]);
+        if (progress)
+            progress(i + 1, count, data);
+    }
 
     json = rules_serialise(&state, rule_count);
 

@@ -1249,6 +1249,13 @@ typedef struct {
     guint generation;
     GBytes *list;
     GSubprocess *proc;
+    GInputStream *in;
+    GDataInputStream *out;
+    GOutputStream *err;
+    char *id;
+    guint pending;
+    gboolean exited;
+    GFunc start;
 } FilterJob;
 
 static void filter_job_free(FilterJob *job)
@@ -1257,6 +1264,10 @@ static void filter_job_free(FilterJob *job)
     g_free(job->name);
     g_bytes_unref(job->list);
     g_clear_object(&job->proc);
+    g_clear_object(&job->in);
+    g_clear_object(&job->out);
+    g_clear_object(&job->err);
+    g_free(job->id);
     g_free(job);
 }
 
@@ -1363,23 +1374,14 @@ static void filter_job_finish(FilterJob *job, const char *id, const char *why)
         list_prepared(job, id, why);
 }
 
-static void filter_jobs_next(GAsyncReadyCallback done)
+/* start runs the job and sets g_filter_busy, or finishes it at once */
+static void filter_jobs_next(GFunc start)
 {
-    GSubprocessFlags flags = G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-                             G_SUBPROCESS_FLAGS_STDERR_PIPE;
-    GError *error = NULL;
     FilterJob *job;
 
     while (!g_filter_busy && (job = g_queue_pop_head(&g_filter_jobs))) {
-        job->proc = g_subprocess_new(flags, &error, KW_FILTER_HELPER, g_filter_dir, NULL);
-        if (!job->proc) {
-            filter_job_finish(job, NULL, error->message);
-            g_clear_error(&error);
-            filter_job_free(job);
-            continue;
-        }
-        g_filter_busy = TRUE;
-        g_subprocess_communicate_async(job->proc, job->list, NULL, done, job);
+        job->start = start;
+        start(job, NULL);
     }
 }
 
@@ -1407,36 +1409,145 @@ static char *filter_job_log(FilterJob *job, GBytes *err)
     return last;
 }
 
-static void filter_job_done(GObject *source, GAsyncResult *res, gpointer data)
+static void filter_job_complete(FilterJob *job)
 {
-    GSubprocess *proc = G_SUBPROCESS(source);
-    FilterJob *job = data;
-    GBytes *out = NULL;
-    GBytes *err = NULL;
-    char *id = NULL;
+    GFunc start = job->start;
+    gboolean ok;
+    GBytes *err;
     char *why;
 
-    if (!g_subprocess_communicate_finish(proc, res, &out, &err, NULL))
+    if (!g_output_stream_is_closed(job->err))
+        g_output_stream_close(job->err, NULL, NULL);
+    err = g_memory_output_stream_steal_as_bytes(G_MEMORY_OUTPUT_STREAM(job->err));
+    if (!job->exited)
         why = g_strdup("the filter compiler could not be run");
     else
         why = filter_job_log(job, err);
 
-    if (out && g_subprocess_get_if_exited(proc) && !g_subprocess_get_exit_status(proc))
-        id = g_strstrip(g_strndup(g_bytes_get_data(out, NULL), g_bytes_get_size(out)));
-    if (id && (strlen(id) != 64 || strspn(id, "0123456789abcdef") != 64))
-        g_clear_pointer(&id, g_free);
+    ok = job->exited && job->id && g_subprocess_get_if_exited(job->proc) &&
+         !g_subprocess_get_exit_status(job->proc);
+    filter_job_finish(job, ok ? job->id : NULL, why ? why : "the filter compiler failed");
 
-    filter_job_finish(job, id, why ? why : "the filter compiler failed");
-
-    g_free(id);
     g_free(why);
-    if (out)
-        g_bytes_unref(out);
-    if (err)
-        g_bytes_unref(err);
+    g_bytes_unref(err);
     filter_job_free(job);
     g_filter_busy = FALSE;
-    filter_jobs_next(filter_job_done);
+    filter_jobs_next(start);
+}
+
+static void filter_job_step(FilterJob *job)
+{
+    if (!--job->pending)
+        filter_job_complete(job);
+}
+
+static gboolean filter_id_valid(const char *id)
+{
+    return strlen(id) == 64 && strspn(id, "0123456789abcdef") == 64;
+}
+
+static void filter_job_progress(FilterJob *job, char **fields)
+{
+    guint64 total;
+    guint64 done;
+    guint stage;
+
+    if (job->profile ||
+        GPOINTER_TO_UINT(g_hash_table_lookup(g_list_gen, job->name)) != job->generation ||
+        wl_proxy_get_version((struct wl_proxy *)g_manager) <
+            KODI_WEB_MANAGER_V1_CONTENT_FILTER_LIST_PROGRESS_SINCE_VERSION)
+        return;
+
+    if (!strcmp(fields[1], "convert"))
+        stage = KODI_WEB_MANAGER_V1_CONTENT_FILTER_LIST_STAGE_CONVERT;
+    else if (!strcmp(fields[1], "compile"))
+        stage = KODI_WEB_MANAGER_V1_CONTENT_FILTER_LIST_STAGE_COMPILE;
+    else
+        return;
+
+    if (!g_ascii_string_to_unsigned(fields[2], 10, 0, G_MAXUINT32, &done, NULL) ||
+        !g_ascii_string_to_unsigned(fields[3], 10, 0, G_MAXUINT32, &total, NULL))
+        return;
+
+    kodi_web_manager_v1_content_filter_list_progress(g_manager, job->name, stage, done, total);
+    kw_flush();
+}
+
+static void filter_job_line(FilterJob *job, const char *line)
+{
+    char **fields = g_strsplit(line, " ", 4);
+    guint n = g_strv_length(fields);
+
+    if (n == 2 && !strcmp(fields[0], "id") && filter_id_valid(fields[1])) {
+        g_free(job->id);
+        job->id = g_strdup(fields[1]);
+    } else if (n == 4 && !strcmp(fields[0], "progress")) {
+        filter_job_progress(job, fields);
+    }
+    g_strfreev(fields);
+}
+
+static void filter_job_read(GObject *source, GAsyncResult *res, gpointer data)
+{
+    FilterJob *job = data;
+    char *line;
+
+    line = g_data_input_stream_read_line_finish_utf8(G_DATA_INPUT_STREAM(source), res, NULL,
+                                                      NULL);
+    if (!line) {
+        filter_job_step(job);
+        return;
+    }
+    filter_job_line(job, line);
+    g_free(line);
+    g_data_input_stream_read_line_async(job->out, G_PRIORITY_DEFAULT, NULL, filter_job_read,
+                                        job);
+}
+
+static void filter_job_spliced(GObject *source, GAsyncResult *res, gpointer data)
+{
+    g_output_stream_splice_finish(G_OUTPUT_STREAM(source), res, NULL);
+    filter_job_step(data);
+}
+
+static void filter_job_exited(GObject *source, GAsyncResult *res, gpointer data)
+{
+    FilterJob *job = data;
+
+    job->exited = g_subprocess_wait_finish(G_SUBPROCESS(source), res, NULL);
+    filter_job_step(job);
+}
+
+static void filter_job_start(gpointer data, gpointer unused)
+{
+    GOutputStreamSpliceFlags close = G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE |
+                                     G_OUTPUT_STREAM_SPLICE_CLOSE_TARGET;
+    GSubprocessFlags flags = G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                             G_SUBPROCESS_FLAGS_STDERR_PIPE;
+    GError *error = NULL;
+    FilterJob *job = data;
+
+    (void)unused;
+    job->proc = g_subprocess_new(flags, &error, KW_FILTER_HELPER, g_filter_dir, NULL);
+    if (!job->proc) {
+        filter_job_finish(job, NULL, error->message);
+        g_clear_error(&error);
+        filter_job_free(job);
+        return;
+    }
+
+    g_filter_busy = TRUE;
+    job->in = g_memory_input_stream_new_from_bytes(job->list);
+    job->out = g_data_input_stream_new(g_subprocess_get_stdout_pipe(job->proc));
+    job->err = g_memory_output_stream_new_resizable();
+    job->pending = 4;
+    g_output_stream_splice_async(g_subprocess_get_stdin_pipe(job->proc), job->in, close,
+                                 G_PRIORITY_DEFAULT, NULL, filter_job_spliced, job);
+    g_output_stream_splice_async(job->err, g_subprocess_get_stderr_pipe(job->proc), close,
+                                 G_PRIORITY_DEFAULT, NULL, filter_job_spliced, job);
+    g_data_input_stream_read_line_async(job->out, G_PRIORITY_DEFAULT, NULL, filter_job_read,
+                                        job);
+    g_subprocess_wait_async(job->proc, NULL, filter_job_exited, job);
 }
 
 static void filter_job_queue(KWView *v, const char *name, guint generation, GBytes *list)
@@ -1449,7 +1560,7 @@ static void filter_job_queue(KWView *v, const char *name, guint generation, GByt
     job->generation = generation;
     job->list = list;
     g_queue_push_tail(&g_filter_jobs, job);
-    filter_jobs_next(filter_job_done);
+    filter_jobs_next(filter_job_start);
 }
 
 static void view_set_user_agent(void *data, struct kodi_web_view_v1 *proxy,
@@ -2199,7 +2310,7 @@ static void registry_global(void *data, struct wl_registry *registry,
     (void)data;
     if (g_strcmp0(interface, kodi_web_manager_v1_interface.name) == 0 && !g_manager) {
         g_manager = wl_registry_bind(registry, name, &kodi_web_manager_v1_interface,
-                                     MIN(version, 1));
+                                     MIN(version, 2));
         g_manager_name = name;
         kodi_web_manager_v1_add_listener(g_manager, &manager_listener, NULL);
     }
