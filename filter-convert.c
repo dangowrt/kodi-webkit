@@ -11,7 +11,6 @@
 
 #define HOST_ANCHOR "^[^:]+://+([^:/]+\\.)?"
 #define SEPARATOR "[^-.%a-zA-Z0-9_]"
-#define SEPARATOR_OR_END "([^-.%a-zA-Z0-9_].*)?$"
 #define REGEX_SPECIAL ".+?()[]{}\\$|"
 
 static const char *const default_types[] = {
@@ -89,6 +88,11 @@ typedef struct {
 } ConvertState;
 
 typedef struct {
+    char *re;
+    char *re_end;
+} UrlPattern;
+
+typedef struct {
     const char *url_filter;
     const FilterOptions *opts;
     GPtrArray *types;
@@ -97,6 +101,8 @@ typedef struct {
     const char *top_url;
     const char *action;
     const char *selector;
+    const char *url_filter_end;
+    const char *top_url_end;
 } RuleSpec;
 
 static void domain_lists_free(DomainLists *lists)
@@ -186,12 +192,10 @@ static gboolean str_array_has(GPtrArray *array, const char *s)
     return FALSE;
 }
 
-static void pattern_char_append(GString *re, unsigned char c, gboolean last)
+static void pattern_char_append(GString *re, unsigned char c)
 {
     if (c == '*')
         g_string_append(re, ".*");
-    else if (c == '^' && last)
-        g_string_append(re, SEPARATOR_OR_END);
     else if (c == '^')
         g_string_append(re, SEPARATOR);
     else if (strchr(REGEX_SPECIAL, c))
@@ -200,10 +204,24 @@ static void pattern_char_append(GString *re, unsigned char c, gboolean last)
         g_string_append_c(re, c);
 }
 
-static char *pattern_regex(const char *pattern)
+/* An address always goes on after its host, so ||host^ needs no end-of-address form. */
+static gboolean pattern_is_host(const char *pattern, gsize n)
+{
+    gsize i;
+
+    if (!g_str_has_prefix(pattern, "||") || n < 4 || pattern[n - 1] != '^')
+        return FALSE;
+    for (i = 2; i < n - 1; i++)
+        if (!g_ascii_isalnum(pattern[i]) && !strchr(".-_:", pattern[i]))
+            return FALSE;
+    return TRUE;
+}
+
+static gboolean pattern_regex(const char *pattern, UrlPattern *out)
 {
     gsize n = strlen(pattern);
     gboolean end = FALSE;
+    gsize base_len = 0;
     GString *re;
     gsize i = 0;
 
@@ -224,17 +242,24 @@ static char *pattern_regex(const char *pattern)
     for (; i < n; i++) {
         if ((unsigned char)pattern[i] > 127) {
             g_string_free(re, TRUE);
-            return NULL;
+            return FALSE;
         }
-        pattern_char_append(re, pattern[i], i == n - 1 && !end);
+        if (i == n - 1)
+            base_len = re->len;
+        pattern_char_append(re, pattern[i]);
     }
+
+    out->re_end = NULL;
+    if (!end && n && pattern[n - 1] == '^' && !pattern_is_host(pattern, n))
+        out->re_end = g_strdup_printf("%.*s$", (int)base_len, re->str);
 
     if (end)
         g_string_append_c(re, '$');
     if (!re->len)
         g_string_append(re, ".*");
 
-    return g_string_free(re, FALSE);
+    out->re = g_string_free(re, FALSE);
+    return TRUE;
 }
 
 static char *domain_entry(const char *start, gsize len)
@@ -434,6 +459,10 @@ static char *rule_json(const RuleSpec *spec)
     if (spec->top_url) {
         g_string_append(out, ",\"if-top-url\":[");
         json_append_string(out, spec->top_url);
+        if (spec->top_url_end) {
+            g_string_append_c(out, ',');
+            json_append_string(out, spec->top_url_end);
+        }
         g_string_append_c(out, ']');
     }
     g_string_append(out, "},\"action\":{\"type\":");
@@ -447,11 +476,26 @@ static char *rule_json(const RuleSpec *spec)
     return g_string_free(out, FALSE);
 }
 
+static void rules_add(GPtrArray *out, const RuleSpec *spec)
+{
+    RuleSpec end_spec;
+
+    g_ptr_array_add(out, rule_json(spec));
+    if (!spec->url_filter_end)
+        return;
+
+    end_spec = *spec;
+    end_spec.url_filter = spec->url_filter_end;
+    end_spec.url_filter_end = NULL;
+    g_ptr_array_add(out, rule_json(&end_spec));
+}
+
 /* A trigger takes one domain condition: excluded domains get their own rule. */
-static void network_rules(GPtrArray *out, const char *re, const FilterOptions *opts,
+static void network_rules(GPtrArray *out, const UrlPattern *pattern, const FilterOptions *opts,
                           const char *action)
 {
-    RuleSpec spec = { re, opts, NULL, NULL, NULL, NULL, action, NULL };
+    RuleSpec spec = { pattern->re, opts, NULL, NULL, NULL, NULL, action, NULL,
+                      pattern->re_end, NULL };
     DomainLists *domains = opts->domains;
 
     spec.types = trigger_types(opts);
@@ -468,7 +512,7 @@ static void network_rules(GPtrArray *out, const char *re, const FilterOptions *o
         goto out;
     }
 
-    g_ptr_array_add(out, rule_json(&spec));
+    rules_add(out, &spec);
 
     if (strcmp(action, "block") || !domains || !domains->include->len ||
         !domains->exclude->len)
@@ -477,7 +521,7 @@ static void network_rules(GPtrArray *out, const char *re, const FilterOptions *o
     spec.domain_key = "if-domain";
     spec.domains = domains->exclude;
     spec.action = "ignore-previous-rules";
-    g_ptr_array_add(out, rule_json(&spec));
+    rules_add(out, &spec);
 
 out:
     g_ptr_array_unref(spec.types);
@@ -516,13 +560,16 @@ static gboolean pattern_is_regex(const char *pattern)
     return n >= 2 && pattern[0] == '/' && pattern[n - 1] == '/';
 }
 
-static void network_exception(ConvertState *state, const char *re, FilterOptions *opts)
+static void network_exception(ConvertState *state, const UrlPattern *pattern,
+                              FilterOptions *opts)
 {
-    RuleSpec spec = { ".*", NULL, NULL, NULL, NULL, NULL, "ignore-previous-rules", NULL };
+    RuleSpec spec = { ".*", NULL, NULL, NULL, NULL, NULL, "ignore-previous-rules", NULL,
+                      NULL, NULL };
     GPtrArray *types;
 
     if (opts->document) {
-        spec.top_url = re;
+        spec.top_url = pattern->re;
+        spec.top_url_end = pattern->re_end;
         g_ptr_array_add(state->document_exception, rule_json(&spec));
         state->stats->network_exception++;
         return;
@@ -532,21 +579,21 @@ static void network_exception(ConvertState *state, const char *re, FilterOptions
         types = g_ptr_array_new();
         g_ptr_array_add(types, "top-document");
         g_ptr_array_add(types, "child-document");
-        spec.url_filter = re;
+        spec.url_filter = pattern->re;
+        spec.url_filter_end = pattern->re_end;
         spec.opts = opts;
         spec.types = types;
-        g_ptr_array_add(opts->elemhide ? state->elemhide : state->generichide,
-                        rule_json(&spec));
+        rules_add(opts->elemhide ? state->elemhide : state->generichide, &spec);
         g_ptr_array_unref(types);
         state->stats->cosmetic_exception++;
         return;
     }
 
-    network_rules(state->exception, re, opts, "ignore-previous-rules");
+    network_rules(state->exception, pattern, opts, "ignore-previous-rules");
     state->stats->network_exception++;
 }
 
-static void network_block(ConvertState *state, const char *re, FilterOptions *opts)
+static void network_block(ConvertState *state, const UrlPattern *pattern, FilterOptions *opts)
 {
     if (opts->elemhide || opts->generichide) {
         state->stats->unsupported_option++;
@@ -559,7 +606,7 @@ static void network_block(ConvertState *state, const char *re, FilterOptions *op
         g_ptr_array_add(opts->types, "top-document");
     }
 
-    network_rules(opts->important ? state->important : state->block, re, opts, "block");
+    network_rules(opts->important ? state->important : state->block, pattern, opts, "block");
     state->stats->network++;
 }
 
@@ -569,8 +616,8 @@ static void network_parse(ConvertState *state, const char *line)
     gboolean exception;
     const char *dollar;
     const char *body;
+    UrlPattern url;
     char *pattern;
-    char *re;
 
     exception = g_str_has_prefix(line, "@@");
     body = exception ? line + 2 : line;
@@ -600,17 +647,17 @@ static void network_parse(ConvertState *state, const char *line)
         goto out;
     }
 
-    re = pattern_regex(pattern);
-    if (!re) {
+    if (!pattern_regex(pattern, &url)) {
         state->stats->non_ascii++;
         goto out;
     }
 
     if (exception)
-        network_exception(state, re, opts);
+        network_exception(state, &url, opts);
     else
-        network_block(state, re, opts);
-    g_free(re);
+        network_block(state, &url, opts);
+    g_free(url.re);
+    g_free(url.re_end);
 
 out:
     options_free(opts);
@@ -704,7 +751,8 @@ static void cosmetic_parse(ConvertState *state, const char *domains, const char 
 
 static char *cosmetic_generic_rule(ConvertState *state, const char *selector)
 {
-    RuleSpec spec = { ".*", NULL, NULL, NULL, NULL, NULL, "css-display-none", selector };
+    RuleSpec spec = { ".*", NULL, NULL, NULL, NULL, NULL, "css-display-none", selector,
+                      NULL, NULL };
     GPtrArray *excluded = NULL;
     GPtrArray *uniq;
     gpointer value;
@@ -732,7 +780,8 @@ static char *cosmetic_generic_rule(ConvertState *state, const char *selector)
 
 static char *cosmetic_specific_rule(ConvertState *state, SpecificEntry *entry)
 {
-    RuleSpec spec = { ".*", NULL, NULL, NULL, NULL, NULL, "css-display-none", NULL };
+    RuleSpec spec = { ".*", NULL, NULL, NULL, NULL, NULL, "css-display-none", NULL, NULL,
+                      NULL };
     GPtrArray *excluded = NULL;
     GPtrArray *include;
     char *json = NULL;
