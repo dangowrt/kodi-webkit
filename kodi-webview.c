@@ -2537,10 +2537,28 @@ static void kw_enable_adaptive_streaming(void)
     g_setenv("WEBKIT_GST_ENABLE_DASH_SUPPORT", "1", FALSE);
 }
 
+static void kw_close_inherited_fds(void)
+{
+    const char *env = g_getenv("WAYLAND_SOCKET");
+    gint64 keep;
+    int fd;
+
+    if (!env || !g_ascii_string_to_signed(env, 10, 3, G_MAXINT - 1, &keep, NULL)) {
+        g_closefrom(3);
+        return;
+    }
+
+    for (fd = 3; fd < keep; fd++)
+        close(fd);
+    g_closefrom(keep + 1);
+}
+
 int main(int argc, char *argv[])
 {
     (void)argc;
     (void)argv;
+
+    kw_close_inherited_fds();
 
     /* Decoder-rank policy must be in place before the engine's media
      * pipeline (and the child processes that run it) start. */
