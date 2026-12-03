@@ -11,6 +11,8 @@
  * usage: kodi-webview-filter STORE
  */
 
+#define _GNU_SOURCE
+
 #include <errno.h>
 #include <pthread.h>
 #include <sched.h>
