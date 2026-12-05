@@ -78,6 +78,7 @@ static struct kodi_web_manager_v1 *g_manager = NULL;
 static uint32_t g_manager_name = 0;
 static gboolean g_right_to_left = FALSE;
 static GHashTable *g_views = NULL;   /* profile id (char*, verbatim) -> KWView* */
+static GHashTable *g_clearing = NULL;   /* profile id -> KWClear* */
 static guint g_view_serial = 0;
 
 static WebKitUserContentFilterStore *g_filter_store = NULL;
@@ -101,8 +102,15 @@ static WebKitColor g_transparent = { 0.0, 0.0, 0.0, 0.0 };
 
 typedef struct {
     char *profile;
+    WebKitNetworkSession *session;
+    gboolean wanted;
+    char *uplink;
+} KWClear;
+
+typedef struct {
+    char *profile;
     guint serial;
-    gboolean ephemeral;             /* profile "default": no on-disk state    */
+    gboolean ephemeral;            /* profile "default": no on-disk state    */
 
     WebKitNetworkSession *session;
     WebKitSettings *settings;
@@ -1886,23 +1894,6 @@ static const struct kodi_web_view_v1_listener view_listener = {
 /* View lifecycle                                                      */
 /* ------------------------------------------------------------------ */
 
-static void view_destroy(KWView *v, gboolean send_protocol_destroy)
-{
-    if (!v)
-        return;
-
-    if (v->cancellable)
-        g_cancellable_cancel(v->cancellable);
-
-    if (send_protocol_destroy && v->proxy) {
-        kodi_web_view_v1_destroy(v->proxy);  /* destructor: frees the proxy */
-        v->proxy = NULL;
-        kw_flush();
-    }
-
-    g_hash_table_remove(g_views, v->profile);  /* value-destroy frees the rest */
-}
-
 static void view_free(gpointer data)
 {
     KWView *v = data;
@@ -2010,6 +2001,53 @@ static WebKitNetworkSession *session_create(const char *data_dir, const char *ca
     return session;
 }
 
+static char *profile_data_dir(const char *profile)
+{
+    return g_build_filename(g_get_user_data_dir(), "kodi-webview", profile, NULL);
+}
+
+static char *profile_cache_dir(const char *profile)
+{
+    return g_build_filename(g_get_user_cache_dir(), "kodi-webview", profile, NULL);
+}
+
+static void tree_remove(GFile *file)
+{
+    GFileEnumerator *children = NULL;
+    GError *error = NULL;
+    GFile *child;
+
+    if (g_file_query_file_type(file, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL) ==
+        G_FILE_TYPE_DIRECTORY)
+        children = g_file_enumerate_children(file, G_FILE_ATTRIBUTE_STANDARD_NAME,
+                                             G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, NULL);
+    while (children && g_file_enumerator_iterate(children, NULL, &child, NULL, NULL) && child)
+        tree_remove(child);
+    g_clear_object(&children);
+
+    if (!g_file_delete(file, NULL, &error) &&
+        !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND))
+        g_warning("cannot remove %s: %s", g_file_peek_path(file), error->message);
+    g_clear_error(&error);
+}
+
+static void profile_storage_remove(const char *profile)
+{
+    char *dirs[] = { profile_data_dir(profile), profile_cache_dir(profile) };
+    GFile *dir;
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS(dirs); i++) {
+        dir = g_file_new_for_path(dirs[i]);
+        if (g_file_query_exists(dir, NULL)) {
+            g_message("profile %s: removing %s", profile, dirs[i]);
+            tree_remove(dir);
+        }
+        g_object_unref(dir);
+        g_free(dirs[i]);
+    }
+}
+
 static gboolean view_storage_create(KWView *v, const char *uplink, char **why)
 {
     WebKitCookieManager *cm;
@@ -2022,8 +2060,8 @@ static gboolean view_storage_create(KWView *v, const char *uplink, char **why)
         return v->session != NULL;
     }
 
-    data_dir = g_build_filename(g_get_user_data_dir(), "kodi-webview", v->profile, NULL);
-    cache_dir = g_build_filename(g_get_user_cache_dir(), "kodi-webview", v->profile, NULL);
+    data_dir = profile_data_dir(v->profile);
+    cache_dir = profile_cache_dir(v->profile);
     cookies = g_build_filename(data_dir, "cookies.db", NULL);
 
     if (g_mkdir_with_parents(data_dir, 0700) || g_mkdir_with_parents(cache_dir, 0700))
@@ -2210,21 +2248,135 @@ static KWView *view_create(const char *profile, const char *uplink, char **why)
 /* Manager events (compositor -> client)                               */
 /* ------------------------------------------------------------------ */
 
-static void manager_want_view(void *data, struct kodi_web_manager_v1 *manager,
-    const char *profile, const char *uplink)
+static void view_want(const char *profile, const char *uplink)
 {
     char *why = NULL;
-    KWView *v;
 
-    (void)data;
-    v = view_create(profile, uplink, &why);
-    if (!v) {
-        kodi_web_manager_v1_view_unavailable(manager, profile,
+    if (!view_create(profile, uplink, &why)) {
+        kodi_web_manager_v1_view_unavailable(g_manager, profile,
             why ? why : "view could not be created");
         kw_flush();
     }
     g_free(why);
     /* No URL is loaded: configuration events then load_url will arrive. */
+}
+
+static void manager_want_view(void *data, struct kodi_web_manager_v1 *manager,
+    const char *profile, const char *uplink)
+{
+    KWClear *c = g_hash_table_lookup(g_clearing, profile);
+
+    (void)data;
+    (void)manager;
+    if (!c) {
+        view_want(profile, uplink);
+        return;
+    }
+    c->wanted = TRUE;
+    g_free(c->uplink);
+    c->uplink = g_strdup(uplink);
+}
+
+static void clear_free(gpointer data)
+{
+    KWClear *c = data;
+
+    g_clear_object(&c->session);
+    g_free(c->profile);
+    g_free(c->uplink);
+    g_free(c);
+}
+
+static void profile_clear_finish(KWClear *c)
+{
+    char *profile = g_steal_pointer(&c->profile);
+    char *uplink = g_steal_pointer(&c->uplink);
+    gboolean wanted = c->wanted;
+
+    g_clear_object(&c->session);
+    profile_storage_remove(profile);
+    g_message("profile %s: storage cleared", profile);
+    kodi_web_manager_v1_profile_cleared(g_manager, profile);
+    kw_flush();
+
+    g_hash_table_remove(g_clearing, profile);
+    if (wanted)
+        view_want(profile, uplink);
+    g_free(profile);
+    g_free(uplink);
+}
+
+static void on_profile_data_cleared(GObject *source, GAsyncResult *res, gpointer data)
+{
+    GError *error = NULL;
+    KWClear *c = data;
+
+    if (!webkit_website_data_manager_clear_finish(WEBKIT_WEBSITE_DATA_MANAGER(source), res,
+                                                  &error)) {
+        g_warning("profile %s: %s", c->profile, error ? error->message : "clearing failed");
+        g_clear_error(&error);
+    }
+    profile_clear_finish(c);
+}
+
+/* WebKit keeps the session of a closed view with the web process it caches; clearing ends both. */
+static void profile_clear_start(KWClear *c, WebKitNetworkSession *session)
+{
+    if (!session) {
+        profile_clear_finish(c);
+        return;
+    }
+    c->session = g_object_ref(session);
+    webkit_website_data_manager_clear(webkit_network_session_get_website_data_manager(session),
+                                      WEBKIT_WEBSITE_DATA_ALL, 0, NULL, on_profile_data_cleared,
+                                      c);
+}
+
+static void view_destroy(KWView *v, gboolean send_protocol_destroy)
+{
+    WebKitNetworkSession *session;
+    KWClear *c;
+
+    if (!v)
+        return;
+
+    if (v->cancellable)
+        g_cancellable_cancel(v->cancellable);
+
+    if (send_protocol_destroy && v->proxy) {
+        kodi_web_view_v1_destroy(v->proxy);  /* destructor: frees the proxy */
+        v->proxy = NULL;
+        kw_flush();
+    }
+
+    c = g_hash_table_lookup(g_clearing, v->profile);
+    session = c ? g_object_ref(v->session) : NULL;
+    g_hash_table_remove(g_views, v->profile);  /* value-destroy frees the rest */
+    if (c) {
+        profile_clear_start(c, session);
+        g_object_unref(session);
+    }
+}
+
+static void manager_clear_profile(void *data, struct kodi_web_manager_v1 *manager,
+    const char *profile)
+{
+    KWClear *c;
+
+    (void)data;
+    (void)manager;
+    if (!id_valid(profile)) {
+        g_warning("clear profile: invalid profile identifier");
+        return;
+    }
+    if (g_hash_table_contains(g_clearing, profile))
+        return;
+
+    c = g_new0(KWClear, 1);
+    c->profile = g_strdup(profile);
+    g_hash_table_insert(g_clearing, g_strdup(profile), c);
+    if (!g_hash_table_lookup(g_views, profile))
+        profile_clear_start(c, NULL);
 }
 
 static void manager_content_filter_list(void *data, struct kodi_web_manager_v1 *manager,
@@ -2297,7 +2449,8 @@ static const struct kodi_web_manager_v1_listener manager_listener = {
     manager_want_view,
     manager_content_filter_list,
     manager_remove_content_filter_list,
-    manager_layout_direction
+    manager_layout_direction,
+    manager_clear_profile
 };
 
 /* ------------------------------------------------------------------ */
@@ -2392,6 +2545,7 @@ static void activate(GApplication *application, gpointer user_data)
         return;
     }
     g_views = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, view_free);
+    g_clearing = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, clear_free);
     g_signal_connect(g_network_monitor_get_default(), "network-changed",
                      G_CALLBACK(on_network_changed), NULL);
     kw_choose_disk_cache();
@@ -2582,6 +2736,8 @@ int main(int argc, char *argv[])
         filter_lists_forget_cached();
     if (g_views)
         g_hash_table_destroy(g_views);
+    if (g_clearing)
+        g_hash_table_destroy(g_clearing);
     g_object_unref(g_app);
     return status;
 }

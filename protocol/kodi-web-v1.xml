@@ -204,6 +204,30 @@
       <arg name="direction" type="uint" enum="layout_direction"/>
     </event>
 
+    <event name="clear_profile">
+      <description summary="discard what a profile stores">
+        The web app of the profile is uninstalled together with its data.
+        The browser discards everything it keeps for the profile, in
+        memory and on disk, and answers with profile_cleared. While a view
+        of the profile exists, which the compositor then closes, the
+        browser discards the storage once that view is destroyed. A
+        want_view for the profile that arrives before the answer is served
+        once the profile is cleared.
+
+        The compositor sends the event again after the browser binds the
+        manager for every profile whose profile_cleared is outstanding.
+      </description>
+      <arg name="profile" type="string" summary="profile identifier"/>
+    </event>
+
+    <request name="profile_cleared">
+      <description summary="a profile's storage is discarded">
+        The browser has discarded what it kept for the profile, in answer
+        to clear_profile.
+      </description>
+      <arg name="profile" type="string" summary="profile identifier"/>
+    </request>
+
     <enum name="content_filter_list_stage" since="2">
       <entry name="convert" value="0" summary="the list is translated into the engine's rules"/>
       <entry name="compile" value="1" summary="the engine compiles the rules"/>
