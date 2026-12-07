@@ -6,9 +6,10 @@
  * content filter store STORE, unless the store holds it already. Prints
  * "progress STAGE DONE TOTAL" lines while converting and compiling, the
  * stage being convert or compile, and then "id ID", the identifier the
- * list is stored under.
+ * list is stored under. With --idle the compile only takes CPU time no
+ * other thread wants.
  *
- * usage: kodi-webview-filter STORE
+ * usage: kodi-webview-filter [--idle] STORE
  */
 
 #define _GNU_SOURCE
@@ -186,22 +187,11 @@ static GBytes *list_convert(GBytes *list, FilterJob *job)
     return g_string_free_to_bytes(json);
 }
 
-int main(int argc, char **argv)
+static void priority_idle(void)
 {
-    FilterJob job = { NULL, NULL, NULL, NULL, 1, G_MAXUINT, G_MAXUINT };
     struct rlimit nice_limit = { 0, 0 };
     struct sched_param param = { 0 };
-    GBytes *list;
     int err;
-
-    if (argc != 2) {
-        fprintf(stderr, "usage: %s STORE\n", argv[0]);
-        return 2;
-    }
-
-    /* the client has no use for a compile it can no longer receive */
-    if (prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() == 1)
-        return 1;
 
     /* WebKit sets its threads' scheduling; RLIMIT_NICE keeps them idle */
     if (setpriority(PRIO_PROCESS, 0, 19))
@@ -211,6 +201,25 @@ int main(int argc, char **argv)
         fprintf(stderr, "SCHED_IDLE: %s\n", strerror(err));
     if (setrlimit(RLIMIT_NICE, &nice_limit))
         fprintf(stderr, "RLIMIT_NICE: %s\n", strerror(errno));
+}
+
+int main(int argc, char **argv)
+{
+    FilterJob job = { NULL, NULL, NULL, NULL, 1, G_MAXUINT, G_MAXUINT };
+    gboolean idle = argc == 3 && !strcmp(argv[1], "--idle");
+    GBytes *list;
+
+    if (argc != 2 && !idle) {
+        fprintf(stderr, "usage: %s [--idle] STORE\n", argv[0]);
+        return 2;
+    }
+
+    /* the client has no use for a compile it can no longer receive */
+    if (prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() == 1)
+        return 1;
+
+    if (idle)
+        priority_idle();
 
     list = stdin_read();
     if (!list)
@@ -223,7 +232,7 @@ int main(int argc, char **argv)
 
     job.id = g_compute_checksum_for_bytes(G_CHECKSUM_SHA256, job.json);
     job.loop = g_main_loop_new(NULL, FALSE);
-    job.store = webkit_user_content_filter_store_new(argv[1]);
+    job.store = webkit_user_content_filter_store_new(argv[argc - 1]);
     compile_progress_watch(&job);
 
     webkit_user_content_filter_store_load(job.store, job.id, NULL, job_loaded, &job);

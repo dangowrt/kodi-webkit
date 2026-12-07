@@ -1320,6 +1320,8 @@ typedef struct {
     char *id;
     guint pending;
     gboolean exited;
+    gboolean idle;
+    gboolean abandoned;
     GFunc start;
 } FilterJob;
 
@@ -1458,6 +1460,27 @@ static gboolean filter_job_awaited(FilterJob *job)
     return FALSE;
 }
 
+/* an unprivileged helper cannot leave SCHED_IDLE, so one a view now waits for starts over */
+static void filter_jobs_hurry(void)
+{
+    FilterJob *again;
+    FilterJob *job;
+    GList *l;
+
+    for (l = g_filter_running.head; l; l = l->next) {
+        job = l->data;
+        if (!job->idle || job->abandoned || !filter_job_awaited(job))
+            continue;
+        again = g_new0(FilterJob, 1);
+        again->name = g_strdup(job->name);
+        again->generation = job->generation;
+        again->list = g_bytes_ref(job->list);
+        g_queue_push_head(&g_filter_jobs, again);
+        job->abandoned = TRUE;
+        g_subprocess_force_exit(job->proc);
+    }
+}
+
 /* start runs the job and adds it to g_filter_running, or finishes it at once */
 static void filter_jobs_next(GFunc start)
 {
@@ -1465,6 +1488,7 @@ static void filter_jobs_next(GFunc start)
     GList *next;
     GList *l;
 
+    filter_jobs_hurry();
     for (l = g_filter_jobs.head; l; l = next) {
         next = l->next;
         job = l->data;
@@ -1515,14 +1539,17 @@ static void filter_job_complete(FilterJob *job)
     if (!g_output_stream_is_closed(job->err))
         g_output_stream_close(job->err, NULL, NULL);
     err = g_memory_output_stream_steal_as_bytes(G_MEMORY_OUTPUT_STREAM(job->err));
-    if (!job->exited)
+    if (job->abandoned)
+        why = NULL;
+    else if (!job->exited)
         why = g_strdup("the filter compiler could not be run");
     else
         why = filter_job_log(job, err);
 
     ok = job->exited && job->id && g_subprocess_get_if_exited(job->proc) &&
          !g_subprocess_get_exit_status(job->proc);
-    filter_job_finish(job, ok ? job->id : NULL, why ? why : "the filter compiler failed");
+    if (!job->abandoned)
+        filter_job_finish(job, ok ? job->id : NULL, why ? why : "the filter compiler failed");
 
     g_free(why);
     g_bytes_unref(err);
@@ -1548,7 +1575,7 @@ static void filter_job_progress(FilterJob *job, char **fields)
     guint64 done;
     guint stage;
 
-    if (job->profile ||
+    if (job->profile || job->abandoned ||
         GPOINTER_TO_UINT(g_hash_table_lookup(g_list_gen, job->name)) != job->generation)
         return;
 
@@ -1622,7 +1649,11 @@ static void filter_job_start(gpointer data, gpointer unused)
     FilterJob *job = data;
 
     (void)unused;
-    job->proc = g_subprocess_new(flags, &error, KW_FILTER_HELPER, g_filter_dir, NULL);
+    job->idle = !filter_job_awaited(job);
+    if (job->idle)
+        job->proc = g_subprocess_new(flags, &error, KW_FILTER_HELPER, "--idle", g_filter_dir, NULL);
+    else
+        job->proc = g_subprocess_new(flags, &error, KW_FILTER_HELPER, g_filter_dir, NULL);
     if (!job->proc) {
         filter_job_finish(job, NULL, error->message);
         g_clear_error(&error);
