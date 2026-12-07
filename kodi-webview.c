@@ -90,7 +90,7 @@ static GHashTable *g_lists = NULL;
 static GHashTable *g_lists_cached = NULL;
 static GHashTable *g_list_gen = NULL;
 static GQueue g_filter_jobs = G_QUEUE_INIT;
-static gboolean g_filter_busy = FALSE;
+static GQueue g_filter_running = G_QUEUE_INIT;
 
 /* pages show their video on Kodi's plane, which the page covers where it paints */
 static gboolean g_video_plane = FALSE;
@@ -1439,12 +1439,43 @@ static void filter_job_finish(FilterJob *job, const char *id, const char *why)
         list_prepared(job, id, why);
 }
 
-/* start runs the job and sets g_filter_busy, or finishes it at once */
+static gboolean filter_job_awaited(FilterJob *job)
+{
+    GHashTableIter it;
+    gpointer value;
+    KWView *v;
+
+    if (job->profile)
+        return TRUE;
+    if (GPOINTER_TO_UINT(g_hash_table_lookup(g_list_gen, job->name)) != job->generation)
+        return FALSE;
+    g_hash_table_iter_init(&it, g_views);
+    while (g_hash_table_iter_next(&it, NULL, &value)) {
+        v = value;
+        if (g_hash_table_contains(v->lists_waiting, job->name))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* start runs the job and adds it to g_filter_running, or finishes it at once */
 static void filter_jobs_next(GFunc start)
 {
     FilterJob *job;
+    GList *next;
+    GList *l;
 
-    while (!g_filter_busy && (job = g_queue_pop_head(&g_filter_jobs))) {
+    for (l = g_filter_jobs.head; l; l = next) {
+        next = l->next;
+        job = l->data;
+        if (!filter_job_awaited(job))
+            continue;
+        g_queue_delete_link(&g_filter_jobs, l);
+        job->start = start;
+        start(job, NULL);
+    }
+
+    while (g_queue_is_empty(&g_filter_running) && (job = g_queue_pop_head(&g_filter_jobs))) {
         job->start = start;
         start(job, NULL);
     }
@@ -1495,8 +1526,8 @@ static void filter_job_complete(FilterJob *job)
 
     g_free(why);
     g_bytes_unref(err);
+    g_queue_remove(&g_filter_running, job);
     filter_job_free(job);
-    g_filter_busy = FALSE;
     filter_jobs_next(start);
 }
 
@@ -1599,7 +1630,7 @@ static void filter_job_start(gpointer data, gpointer unused)
         return;
     }
 
-    g_filter_busy = TRUE;
+    g_queue_push_tail(&g_filter_running, job);
     job->in = g_memory_input_stream_new_from_bytes(job->list);
     job->out = g_data_input_stream_new(g_subprocess_get_stdout_pipe(job->proc));
     job->err = g_memory_output_stream_new_resizable();
@@ -1861,6 +1892,7 @@ static void view_add_content_filter_list(void *data, struct kodi_web_view_v1 *pr
     if (!id) {
         if (g_hash_table_add(v->lists_waiting, g_strdup(name)))
             v->pending++;
+        filter_jobs_next(filter_job_start);
         return;
     }
     key = g_strconcat("list:", name, NULL);
