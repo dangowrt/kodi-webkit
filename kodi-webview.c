@@ -11,7 +11,8 @@
  * Runtime model: Kodi spawns this binary with NO arguments, environment
  * WPE_PLATFORM=wayland and an inherited WAYLAND_SOCKET. The browser is the
  * Wayland client. View state reports (url_changed, title_changed, favicon,
- * load_progress, navigation_state, error, exit, media_state, destroy) are
+ * load_progress, navigation_state, error, exit, media_state,
+ * text_field_activated, destroy) are
  * client-to-compositor REQUESTS; the compositor's commands (want_view,
  * content_filter_list, remove_content_filter_list on the manager;
  * set_user_agent, add_user_script, add_content_filter,
@@ -168,6 +169,9 @@ typedef struct {
     "av01*,av1,x-av1,theora\""
 
 #define KW_MEDIA_WORLD "kodi-media"
+#define KW_KEYBOARD_WORLD "kodi-keyboard"
+/* the 4096 bytes of a Wayland message, less room for its header, as zwp_text_input_v3 has it */
+#define KW_FIELD_TEXT_MAX 4000
 
 typedef struct {
     const char *file;
@@ -181,6 +185,7 @@ static const KWScript kw_scripts[] = {
     { "decoding-info.js", WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, NULL },
     /* its own world: pages can neither see nor post to its handler */
     { "media.js", WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, KW_MEDIA_WORLD },
+    { "keyboard.js", WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, KW_KEYBOARD_WORLD },
 };
 
 static void kw_flush(void)
@@ -742,6 +747,24 @@ static void on_kodi_message(WebKitUserContentManager *ucm, JSCValue *value, gpoi
     else if (!strcmp(message, "retry"))
         view_retry(user_data);
     g_free(message);
+}
+
+static void on_keyboard_message(WebKitUserContentManager *ucm, JSCValue *value,
+    gpointer user_data)
+{
+    KWView *v = user_data;
+    char *text;
+
+    (void)ucm;
+    if (!v->proxy || !jsc_value_is_string(value))
+        return;
+
+    text = jsc_value_to_string(value);
+    if (strlen(text) <= KW_FIELD_TEXT_MAX) {
+        kodi_web_view_v1_text_field_activated(v->proxy, text);
+        kw_flush();
+    }
+    g_free(text);
 }
 
 static void on_close(WebKitWebView *view, gpointer user_data)
@@ -2118,6 +2141,10 @@ static void view_scripts_add(KWView *v)
     webkit_user_content_manager_register_script_message_handler(v->ucm, "kodi", NULL);
     webkit_user_content_manager_register_script_message_handler(v->ucm, "kodimedia",
                                                                 KW_MEDIA_WORLD);
+    g_signal_connect(v->ucm, "script-message-received::kodikeyboard",
+                     G_CALLBACK(on_keyboard_message), v);
+    webkit_user_content_manager_register_script_message_handler(v->ucm, "kodikeyboard",
+                                                                KW_KEYBOARD_WORLD);
 
     for (i = 0; i < G_N_ELEMENTS(kw_scripts); i++) {
         script = script_load(&kw_scripts[i]);

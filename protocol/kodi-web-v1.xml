@@ -382,6 +382,24 @@
       <arg name="paused" type="uint" summary="1 unless media is playing"/>
     </request>
 
+    <request name="text_field_activated">
+      <description summary="the user tapped or clicked the focused text field">
+        The user tapped or clicked the element of the view's page that has
+        the focus, and that element takes typed text: a text field, a text
+        area or editable content. The compositor decides what follows,
+        usually showing its on-screen keyboard. Sent for every such tap or
+        click, the one that gave the field the focus included, and after
+        the zwp_text_input_v3 requests that follow from the field taking
+        the focus. Focus that a key or a script moves to a field is not
+        reported, and neither is a field that asks for no keyboard with
+        inputmode "none".
+
+        The text is what the field holds, for the keyboard to start from.
+        It is empty for a field whose text is hidden, such as a password.
+      </description>
+      <arg name="text" type="string" summary="the field's text, or empty"/>
+    </request>
+
     <event name="set_user_agent">
       <description summary="set the user agent of this view">
         The user agent string this view presents. Takes effect from the
