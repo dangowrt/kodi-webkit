@@ -498,6 +498,28 @@ static void send_favicon_buffer(KWView *v, WebKitImage *image, GBytes *bytes)
         v->profile, width, height, stride);
 }
 
+#define KW_URI_UNPARSABLE "(unparsable URI)"
+
+static char *uri_for_log(const char *uri)
+{
+    const char *scheme;
+    GUri *parsed;
+    char *text;
+
+    if (!uri)
+        return g_strdup(KW_URI_UNPARSABLE);
+    scheme = g_uri_peek_scheme(uri);
+    if (scheme && (!strcmp(scheme, "data") || !strcmp(scheme, "blob")))
+        return g_strconcat(scheme, ":", NULL);
+    parsed = g_uri_parse(uri, G_URI_FLAGS_PARSE_RELAXED | G_URI_FLAGS_ENCODED, NULL);
+    if (!parsed)
+        return g_strdup(KW_URI_UNPARSABLE);
+    text = g_uri_to_string_partial(parsed, G_URI_HIDE_USERINFO | G_URI_HIDE_PASSWORD |
+                                           G_URI_HIDE_QUERY | G_URI_HIDE_FRAGMENT);
+    g_uri_unref(parsed);
+    return text;
+}
+
 /*
  * This WPE 2.54 build exposes NO favicon-change signal (WebKitFaviconDatabase
  * has no "favicon-changed" signal and WebKitWebView has no "favicon" property;
@@ -531,22 +553,26 @@ static void favicon_stop_poll(KWView *v)
 static void on_page_icons_ready(GObject *source, GAsyncResult *res, gpointer user_data)
 {
     KWView *v = user_data;
-    const char *uri = v->web_view ? webkit_web_view_get_uri(v->web_view) : "";
+    WebKitImageList *list;
     GError *error = NULL;
-    WebKitImageList *list = webkit_favicon_database_get_page_icons_finish(
-        WEBKIT_FAVICON_DATABASE(source), res, &error);
+    char *uri;
+
+    list = webkit_favicon_database_get_page_icons_finish(WEBKIT_FAVICON_DATABASE(source), res,
+                                                         &error);
+    uri = uri_for_log(v->web_view ? webkit_web_view_get_uri(v->web_view) : NULL);
     if (!list) {
         if (error && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
             /* view torn down; stay quiet */
         } else if (error && g_error_matches(error, WEBKIT_FAVICON_DATABASE_ERROR,
                                             WEBKIT_FAVICON_DATABASE_ERROR_FAVICON_NOT_FOUND)) {
             if (v->favicon_tries >= KW_FAVICON_MAX_TRIES)
-                g_message("favicon: %s %s -> none (not found)", v->profile, uri ? uri : "");
+                g_message("favicon: %s %s -> none (not found)", v->profile, uri);
         } else {
-            g_message("favicon: %s %s -> error: %s", v->profile, uri ? uri : "",
+            g_message("favicon: %s %s -> error: %s", v->profile, uri,
                 error ? error->message : "(no message)");
         }
         g_clear_error(&error);
+        g_free(uri);
         return;
     }
 
@@ -564,33 +590,38 @@ static void on_page_icons_ready(GObject *source, GAsyncResult *res, gpointer use
                 g_free(v->last_favicon_hash);
                 v->last_favicon_hash = hash;   /* transferred */
                 g_message("favicon: %s %s -> %zu icon(s), sending %dx%d",
-                    v->profile, uri ? uri : "", (size_t)n, w, h);
+                    v->profile, uri, (size_t)n, w, h);
                 send_favicon_buffer(v, image, bytes);
             } else {
                 g_free(hash);
                 g_message("favicon: %s %s -> %zu icon(s), unchanged %dx%d",
-                    v->profile, uri ? uri : "", (size_t)n, w, h);
+                    v->profile, uri, (size_t)n, w, h);
             }
         }
         v->favicon_done = TRUE;
         favicon_stop_poll(v);
     } else if (v->favicon_tries >= KW_FAVICON_MAX_TRIES) {
         g_message("favicon: %s %s -> empty list after %d tries",
-            v->profile, uri ? uri : "", v->favicon_tries);
+            v->profile, uri, v->favicon_tries);
     }
     webkit_image_list_unref(list);   /* transfer full: the only owned ref */
+    g_free(uri);
 }
 
 static void fetch_favicon(KWView *v)
 {
+    char *shown;
+
     if (!v->web_view)
         return;
     const char *uri = webkit_web_view_get_uri(v->web_view);
     if (!uri || !*uri || g_strcmp0(uri, "about:blank") == 0)
         return;
     if (!v->favicon_db) {
+        shown = uri_for_log(uri);
         g_message("favicon: %s %s -> skipped (favicon database not available)",
-            v->profile, uri);
+            v->profile, shown);
+        g_free(shown);
         return;
     }
     webkit_favicon_database_get_page_icons(v->favicon_db, uri, v->cancellable,
@@ -714,12 +745,15 @@ static void on_media_message(WebKitUserContentManager *ucm, JSCValue *value, gpo
 
 static void view_retry(KWView *v)
 {
+    char *shown;
     char *uri;
 
     if (!v->retry_uri)
         return;
     uri = g_steal_pointer(&v->retry_uri);
-    g_message("view %s: retrying %s", v->profile, uri);
+    shown = uri_for_log(uri);
+    g_message("view %s: retrying %s", v->profile, shown);
+    g_free(shown);
     webkit_web_view_load_uri(v->web_view, uri);
     g_free(uri);
 }
