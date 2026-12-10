@@ -1461,9 +1461,7 @@ static void filter_job_progress(FilterJob *job, char **fields)
     guint stage;
 
     if (job->profile ||
-        GPOINTER_TO_UINT(g_hash_table_lookup(g_list_gen, job->name)) != job->generation ||
-        wl_proxy_get_version((struct wl_proxy *)g_manager) <
-            KODI_WEB_MANAGER_V1_CONTENT_FILTER_LIST_PROGRESS_SINCE_VERSION)
+        GPOINTER_TO_UINT(g_hash_table_lookup(g_list_gen, job->name)) != job->generation)
         return;
 
     if (!strcmp(fields[1], "convert"))
@@ -2461,9 +2459,9 @@ static void registry_global(void *data, struct wl_registry *registry,
     uint32_t name, const char *interface, uint32_t version)
 {
     (void)data;
+    (void)version;
     if (g_strcmp0(interface, kodi_web_manager_v1_interface.name) == 0 && !g_manager) {
-        g_manager = wl_registry_bind(registry, name, &kodi_web_manager_v1_interface,
-                                     MIN(version, 2));
+        g_manager = wl_registry_bind(registry, name, &kodi_web_manager_v1_interface, 1);
         g_manager_name = name;
         kodi_web_manager_v1_add_listener(g_manager, &manager_listener, NULL);
     }
