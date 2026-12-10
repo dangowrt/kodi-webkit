@@ -293,6 +293,30 @@
              summary="a user script or content filter could not be applied"/>
     </enum>
 
+    <enum name="console_level">
+      <description summary="how severe a console message is">
+        The level of a console_message, in order of falling severity.
+        set_console_reporting names the last level of that order the
+        browser reports, so that warning asks for errors and warnings.
+      </description>
+      <entry name="none" value="0" summary="no message"/>
+      <entry name="error" value="1" summary="an error"/>
+      <entry name="warning" value="2" summary="a warning"/>
+      <entry name="info" value="3" summary="an informational message"/>
+      <entry name="debug" value="4" summary="a debugging message"/>
+    </enum>
+
+    <enum name="console_source">
+      <entry name="javascript" value="0"
+             summary="the script engine, such as an uncaught exception"/>
+      <entry name="network" value="1" summary="a resource that failed to load"/>
+      <entry name="console_api" value="2"
+             summary="a call of the console API by a script of the page"/>
+      <entry name="security" value="3"
+             summary="a security policy, such as a load it blocked"/>
+      <entry name="other" value="4" summary="anything else"/>
+    </enum>
+
     <request name="destroy" type="destructor">
       <description summary="destroy the view">
         The browser is done with the view. Sent in answer to the close
@@ -398,6 +422,36 @@
         It is empty for a field whose text is hidden, such as a password.
       </description>
       <arg name="text" type="string" summary="the field's text, or empty"/>
+    </request>
+
+    <request name="console_message">
+      <description summary="a message on the page's console">
+        A message the engine put on the console of the view's current
+        page, such as a call of the console API, an uncaught exception, a
+        resource that failed to load or a load a security policy blocked.
+        Sent only for the levels set_console_reporting asked for.
+
+        The URL names the document or resource the message comes from. It
+        carries no query and no fragment, and may be empty.
+
+        The browser limits how many messages it sends for a page and how
+        long the URL and the text are. The compositor may ignore what
+        exceeds its own bounds and does not treat an excess as a protocol
+        error.
+      </description>
+      <arg name="level" type="uint" enum="console_level"/>
+      <arg name="source" type="uint" enum="console_source"/>
+      <arg name="url" type="string" summary="where the message comes from, or empty"/>
+      <arg name="line" type="uint" summary="line number at that URL, or 0 if unknown"/>
+      <arg name="text" type="string" summary="the message"/>
+    </request>
+
+    <request name="console_overflow">
+      <description summary="further console messages are dropped">
+        The browser reached its limit of console_message requests for the
+        view's current page and drops the further messages of that page.
+        Sent at most once per committed load.
+      </description>
     </request>
 
     <event name="set_user_agent">
@@ -510,6 +564,17 @@
         video decoded in hardware only.
       </description>
       <arg name="allowed" type="uint" summary="1 to allow software video decoding"/>
+    </event>
+
+    <event name="set_console_reporting">
+      <description summary="which console messages the view reports">
+        The browser reports the messages on the console of this view's
+        pages, up to the given level, with console_message requests. none
+        ends the reporting. Takes effect from the next navigation. A view
+        that never receives it reports nothing.
+      </description>
+      <arg name="level" type="uint" enum="console_level"
+           summary="the last level reported"/>
     </event>
   </interface>
 </protocol>

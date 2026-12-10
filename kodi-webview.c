@@ -1743,6 +1743,14 @@ static void view_set_software_video_decoding(void *data, struct kodi_web_view_v1
         allowed ? NULL : KW_HARDWARE_VIDEO_TYPES);
 }
 
+static void view_set_console_reporting(void *data, struct kodi_web_view_v1 *proxy,
+    uint32_t level)
+{
+    (void)data;
+    (void)proxy;
+    (void)level;
+}
+
 static void view_add_user_script(void *data, struct kodi_web_view_v1 *proxy,
     const char *name, int32_t fd, uint32_t size)
 {
@@ -1908,7 +1916,8 @@ static const struct kodi_web_view_v1_listener view_listener = {
     view_set_active,
     view_close,
     view_set_viewport,
-    view_set_software_video_decoding
+    view_set_software_video_decoding,
+    view_set_console_reporting
 };
 
 /* ------------------------------------------------------------------ */
