@@ -151,19 +151,22 @@ static gpointer receiver_run(gpointer data)
 
 static gboolean receive_hello_reply(GstKodiVideoSink *self)
 {
-    struct kodi_web_video_hello_reply reply;
+    struct kodi_web_video_hello_reply *reply = g_malloc(sizeof(*reply));
+    gboolean valid;
 
-    if (recv(self->fd, &reply, sizeof(reply), 0) != sizeof(reply) ||
-        reply.type != KODI_WEB_VIDEO_HELLO_REPLY ||
-        reply.version != KODI_WEB_VIDEO_VERSION)
-        return FALSE;
+    valid = recv(self->fd, reply, sizeof(*reply), 0) == sizeof(*reply) &&
+        reply->type == KODI_WEB_VIDEO_HELLO_REPLY &&
+        reply->version == KODI_WEB_VIDEO_VERSION;
+    if (valid) {
+        self->format_count = MIN(reply->format_count, KODI_WEB_VIDEO_MAX_FORMATS);
+        memcpy(self->formats, reply->formats, sizeof(self->formats));
+        self->held_frames = reply->held_frames;
+        memcpy(self->dma_heap, reply->dma_heap, sizeof(self->dma_heap));
+        self->dma_heap[sizeof(self->dma_heap) - 1] = '\0';
+    }
 
-    self->format_count = MIN(reply.format_count, KODI_WEB_VIDEO_MAX_FORMATS);
-    memcpy(self->formats, reply.formats, sizeof(self->formats));
-    self->held_frames = reply.held_frames;
-    memcpy(self->dma_heap, reply.dma_heap, sizeof(self->dma_heap));
-    self->dma_heap[sizeof(self->dma_heap) - 1] = '\0';
-    return self->format_count > 0;
+    g_free(reply);
+    return valid && self->format_count > 0;
 }
 
 static gboolean connection_open(GstKodiVideoSink *self, const char *path)
