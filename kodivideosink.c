@@ -49,6 +49,7 @@ struct _GstKodiVideoSink {
     guint32 format_count;
     guint32 held_frames;
     char dma_heap[NAME_MAX + 1];
+    gint declined;
 
     GMutex lock;
     GHashTable *held;
@@ -119,7 +120,11 @@ static void held_release(GstKodiVideoSink *self, guint32 id)
 
 static gpointer receiver_run(gpointer data)
 {
-    struct kodi_web_video_release release;
+    union {
+        uint32_t type;
+        struct kodi_web_video_release release;
+        struct kodi_web_video_decline decline;
+    } message;
     GstKodiVideoSink *self = data;
     struct pollfd fds[2];
     ssize_t len;
@@ -135,11 +140,15 @@ static gpointer receiver_run(gpointer data)
         if (!fds[0].revents)
             continue;
 
-        len = recv(self->fd, &release, sizeof(release), 0);
+        len = recv(self->fd, &message, sizeof(message), 0);
         if (len <= 0)
             break;
-        if (len == sizeof(release) && release.type == KODI_WEB_VIDEO_RELEASE)
-            held_release(self, release.id);
+        if (len == sizeof(message.release) &&
+            message.type == KODI_WEB_VIDEO_RELEASE)
+            held_release(self, message.release.id);
+        else if (len == sizeof(message.decline) &&
+            message.type == KODI_WEB_VIDEO_DECLINE)
+            g_atomic_int_set(&self->declined, TRUE);
     }
 
     /* Kodi lets go of every frame once the connection is gone */
@@ -163,10 +172,11 @@ static gboolean receive_hello_reply(GstKodiVideoSink *self)
         self->held_frames = reply->held_frames;
         memcpy(self->dma_heap, reply->dma_heap, sizeof(self->dma_heap));
         self->dma_heap[sizeof(self->dma_heap) - 1] = '\0';
+        g_atomic_int_set(&self->declined, !self->format_count);
     }
 
     g_free(reply);
-    return valid && self->format_count > 0;
+    return valid;
 }
 
 static gboolean connection_open(GstKodiVideoSink *self, const char *path)
@@ -208,6 +218,7 @@ static void connection_close(GstKodiVideoSink *self)
     self->format_count = 0;
     self->held_frames = 0;
     self->dma_heap[0] = '\0';
+    g_atomic_int_set(&self->declined, FALSE);
 }
 
 static gboolean gst_kodi_video_sink_start(GstBaseSink *bsink)
@@ -254,8 +265,12 @@ static GstCaps *gst_kodi_video_sink_get_caps(GstBaseSink *bsink,
     char *name;
     guint32 i;
 
-    if (!self->format_count)
+    if (self->fd < 0)
         return gst_pad_get_pad_template_caps(GST_BASE_SINK_PAD(bsink));
+
+    /* the player draws video this sink takes no format of */
+    if (!self->format_count)
+        return gst_caps_new_empty();
 
     g_value_init(&formats, GST_TYPE_LIST);
     g_value_init(&format, G_TYPE_STRING);
@@ -476,6 +491,9 @@ static GstFlowReturn gst_kodi_video_sink_show_frame(GstVideoSink *vsink,
     int fds[KODI_WEB_VIDEO_MAX_PLANES];
     struct kodi_web_video_frame frame;
     const GstVideoInfo *info;
+
+    if (g_atomic_int_get(&self->declined))
+        return GST_FLOW_OK;
 
     info = &self->drm_info.vinfo;
     memset(&frame, 0, sizeof(frame));
