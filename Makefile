@@ -30,22 +30,39 @@ GENERATED := kodi-web-v1-client-protocol.h kodi-web-v1-protocol.c
 
 all: kodi-webview kodi-webview-filter libgstkodiaudiosink.so libgstkodivideosink.so
 
-kodi-webview: kodi-webview.c protocol/kodi-web-audio.h protocol/kodi-web-video.h $(GENERATED)
+kodi-webview: kodi-webview.o kodi-web-v1-protocol.o
+	$(CC) $(CFLAGS) -o $@ kodi-webview.o kodi-web-v1-protocol.o $(LDFLAGS) $(DEPS_LIBS)
+
+kodi-webview.o: kodi-webview.c protocol/kodi-web-audio.h protocol/kodi-web-video.h $(GENERATED)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPS_CFLAGS) -I. \
 		-DKW_FILTER_HELPER='"$(LIBEXECDIR)/kodi-webview-filter"' \
 		-DKW_SCRIPT_DIR='"$(SCRIPTDIR)"' \
 		$(if $(WIDEVINE_PRELOAD),-DKW_WIDEVINE_PRELOAD='"$(WIDEVINE_PRELOAD)"') \
-		-o $@ kodi-webview.c kodi-web-v1-protocol.c $(LDFLAGS) $(DEPS_LIBS)
+		-c -o $@ kodi-webview.c
 
-kodi-webview-filter: kodi-webview-filter.c filter-convert.c filter-convert.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(FILTER_CFLAGS) -I. \
-		-o $@ kodi-webview-filter.c filter-convert.c $(LDFLAGS) $(FILTER_LIBS)
+kodi-web-v1-protocol.o: kodi-web-v1-protocol.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPS_CFLAGS) -I. -c -o $@ kodi-web-v1-protocol.c
 
-libgstkodiaudiosink.so: kodiaudiosink.c protocol/kodi-web-audio.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC -shared $(SINK_CFLAGS) -I. -o $@ kodiaudiosink.c $(LDFLAGS) $(SINK_LIBS)
+kodi-webview-filter: kodi-webview-filter.o filter-convert.o
+	$(CC) $(CFLAGS) -o $@ kodi-webview-filter.o filter-convert.o $(LDFLAGS) $(FILTER_LIBS)
 
-libgstkodivideosink.so: kodivideosink.c protocol/kodi-web-video.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC -shared $(VSINK_CFLAGS) -I. -o $@ kodivideosink.c $(LDFLAGS) $(VSINK_LIBS)
+kodi-webview-filter.o: kodi-webview-filter.c filter-convert.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(FILTER_CFLAGS) -I. -c -o $@ kodi-webview-filter.c
+
+filter-convert.o: filter-convert.c filter-convert.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(FILTER_CFLAGS) -I. -c -o $@ filter-convert.c
+
+libgstkodiaudiosink.so: kodiaudiosink.o
+	$(CC) $(CFLAGS) -fPIC -shared -o $@ kodiaudiosink.o $(LDFLAGS) $(SINK_LIBS)
+
+kodiaudiosink.o: kodiaudiosink.c protocol/kodi-web-audio.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC $(SINK_CFLAGS) -I. -c -o $@ kodiaudiosink.c
+
+libgstkodivideosink.so: kodivideosink.o
+	$(CC) $(CFLAGS) -fPIC -shared -o $@ kodivideosink.o $(LDFLAGS) $(VSINK_LIBS)
+
+kodivideosink.o: kodivideosink.c protocol/kodi-web-video.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC $(VSINK_CFLAGS) -I. -c -o $@ kodivideosink.c
 
 kodi-web-v1-client-protocol.h: protocol/kodi-web-v1.xml
 	$(WAYLAND_SCANNER) client-header $< $@
@@ -62,6 +79,6 @@ install: all
 	install -m 0644 scripts/*.js $(DESTDIR)$(SCRIPTDIR)/
 
 clean:
-	rm -f kodi-webview kodi-webview-filter libgstkodiaudiosink.so libgstkodivideosink.so $(GENERATED)
+	rm -f kodi-webview kodi-webview-filter libgstkodiaudiosink.so libgstkodivideosink.so $(GENERATED) *.o
 
 .PHONY: all install clean
