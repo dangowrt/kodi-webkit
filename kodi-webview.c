@@ -1418,7 +1418,7 @@ static char *filter_job_log(FilterJob *job, GBytes *err)
     char *text;
     guint i;
 
-    if (!err)
+    if (!g_bytes_get_size(err))
         return NULL;
     text = g_strndup(g_bytes_get_data(err, NULL), g_bytes_get_size(err));
     lines = g_strsplit(text, "\n", -1);
