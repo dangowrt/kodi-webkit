@@ -18,7 +18,8 @@
  *                               layout, colorimetry; carries one descriptor
  *                               (SCM_RIGHTS) per DMA-BUF object
  *  Kodi -> sink  RELEASE        id of a frame Kodi no longer shows
- *  sink -> Kodi  CLEAR          the sink shows nothing until its next FRAME
+ *  sink -> Kodi  CLEAR          the video ended; the sink shows nothing until
+ *                               its next FRAME
  *  sink -> Kodi  RECT           where on the view the video is shown, in the
  *                               view's pixels; an empty one leaves the
  *                               placement to Kodi

@@ -529,18 +529,24 @@ static GstFlowReturn gst_kodi_video_sink_show_frame(GstVideoSink *vsink,
     return GST_FLOW_OK;
 }
 
-static gboolean gst_kodi_video_sink_event(GstBaseSink *bsink, GstEvent *event)
+static GstStateChangeReturn gst_kodi_video_sink_change_state(
+    GstElement *element, GstStateChange transition)
 {
     struct kodi_web_video_clear clear = { KODI_WEB_VIDEO_CLEAR };
-    GstKodiVideoSink *self = GST_KODI_VIDEO_SINK(bsink);
+    GstKodiVideoSink *self = GST_KODI_VIDEO_SINK(element);
+    GstStateChangeReturn ret;
 
-    if (GST_EVENT_TYPE(event) == GST_EVENT_FLUSH_STOP && self->fd >= 0 &&
-        send(self->fd, &clear, sizeof(clear), MSG_NOSIGNAL) != sizeof(clear))
+    ret = GST_ELEMENT_CLASS(gst_kodi_video_sink_parent_class)->change_state(
+        element, transition);
+    if (transition != GST_STATE_CHANGE_PAUSED_TO_READY ||
+        ret == GST_STATE_CHANGE_FAILURE || self->fd < 0 ||
+        g_atomic_int_get(&self->declined))
+        return ret;
+
+    if (send(self->fd, &clear, sizeof(clear), MSG_NOSIGNAL) != sizeof(clear))
         GST_WARNING_OBJECT(self, "cannot clear Kodi's video: %s",
             g_strerror(errno));
-
-    return GST_BASE_SINK_CLASS(gst_kodi_video_sink_parent_class)->event(bsink,
-        event);
+    return ret;
 }
 
 static void gst_kodi_video_sink_finalize(GObject *object)
@@ -574,6 +580,8 @@ static void gst_kodi_video_sink_class_init(GstKodiVideoSinkClass *klass)
         "Sink/Video", "Shows DMA-BUF video frames on Kodi's video plane",
         "Daniel Golle <daniel@makrotopia.org>");
     gst_element_class_add_static_pad_template(element_class, &sink_template);
+    element_class->change_state =
+        GST_DEBUG_FUNCPTR(gst_kodi_video_sink_change_state);
 
     object_class->finalize = gst_kodi_video_sink_finalize;
     object_class->set_property = gst_kodi_video_sink_set_property;
@@ -588,7 +596,6 @@ static void gst_kodi_video_sink_class_init(GstKodiVideoSinkClass *klass)
     bsink_class->set_caps = GST_DEBUG_FUNCPTR(gst_kodi_video_sink_set_caps);
     bsink_class->propose_allocation =
         GST_DEBUG_FUNCPTR(gst_kodi_video_sink_propose_allocation);
-    bsink_class->event = GST_DEBUG_FUNCPTR(gst_kodi_video_sink_event);
     bsink_class->query = GST_DEBUG_FUNCPTR(gst_kodi_video_sink_query);
     vsink_class->show_frame = GST_DEBUG_FUNCPTR(gst_kodi_video_sink_show_frame);
 }
