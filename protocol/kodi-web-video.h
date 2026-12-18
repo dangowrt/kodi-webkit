@@ -10,18 +10,22 @@
  *
  *  sink -> Kodi  HELLO          version
  *  Kodi -> sink  HELLO_REPLY    version, the DRM formats and modifiers Kodi
- *                               can show, none once it has declined, the
- *                               frames Kodi keeps while it waits for the next
- *                               one, and the DMA-BUF heap whose buffers Kodi
- *                               can show
+ *                               can show, none once it has declined and none
+ *                               while another sink holds the display plane,
+ *                               the frames Kodi keeps while it waits for the
+ *                               next one, and the DMA-BUF heap whose buffers
+ *                               Kodi can show, none for a sink that is
+ *                               offered no format
  *  sink -> Kodi  FRAME          id, size, DRM format and modifier, plane
  *                               layout, colorimetry; carries one descriptor
  *                               (SCM_RIGHTS) per DMA-BUF object
  *  Kodi -> sink  RELEASE        id of a frame Kodi no longer shows
- *  sink -> Kodi  CLEAR          the video ended; the sink shows nothing until
- *                               its next FRAME
- *  sink -> Kodi  RECT           where on the view the video is shown, in the
- *                               view's pixels; an empty one leaves the
+ *  sink -> Kodi  CLEAR          sent when the video ends: the sink shows nothing
+ *                               until its next FRAME
+ *  sink -> Kodi  RECT           where on the view the picture is shown, in the
+ *                               view's pixels, the page's object-fit already
+ *                               applied: Kodi scales the picture to exactly
+ *                               that rectangle; an empty one leaves the
  *                               placement to Kodi
  *  Kodi -> sink  DECLINE        Kodi shows no frame of any sink any more
  *
@@ -31,6 +35,12 @@
  * a page together with its video, Kodi declines: it releases the frames it has
  * and every frame it still receives without showing them, and a sink that
  * connects later is offered no format.
+ *
+ * One sink at a time holds the display plane: the first to say HELLO, from
+ * that HELLO until its connection closes. A sink that says HELLO meanwhile is
+ * offered no format, and Kodi releases every frame of such a sink without
+ * showing it; its video is shown by other means. Once the holder's connection
+ * has closed, the next sink to say HELLO holds the plane.
  */
 
 #ifndef KODI_WEB_VIDEO_H
