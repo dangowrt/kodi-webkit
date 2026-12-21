@@ -2079,7 +2079,12 @@ static void view_owned_scheme_add(KWView *v, JSCValue *entry, GPtrArray *bodies)
 
 static void view_setup_apply(KWView *v, JSCValue *setup, GPtrArray *bodies)
 {
+    gboolean transparent;
     char *user_agent;
+
+    kw_value_boolean(setup, "transparent", &transparent);
+    if (transparent)
+        webkit_web_view_set_background_color(v->web_view, &g_transparent);
 
     kw_value_string(setup, "userAgent", &user_agent);
     view_user_agent_set(v, user_agent);
