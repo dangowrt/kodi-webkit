@@ -76,6 +76,7 @@ static gboolean g_right_to_left = FALSE;
 static GHashTable *g_views = NULL;   /* Kodi's view number -> KWView* */
 static GHashTable *g_sessions = NULL;   /* profile id -> WebKitNetworkSession* */
 static GHashTable *g_clearing = NULL;   /* profile id -> KWClear* */
+static GHashTable *g_schemes = NULL;   /* schemes registered with the engine, for good */
 
 static WebKitUserContentFilterStore *g_filter_store = NULL;
 static char *g_filter_dir = NULL;
@@ -148,6 +149,8 @@ typedef struct {
     gboolean ask_documents;         /* Kodi answers documents we cannot show  */
     GHashTable *document_requests;  /* request id -> KWDocumentRequest*       */
     char *handed_url;               /* response Kodi loads a document for     */
+    GPtrArray *owned_schemes;       /* schemes whose requests Kodi answers    */
+    GHashTable *resource_requests;  /* request id -> WebKitURISchemeRequest*  */
 
     GCancellable *cancellable;      /* cancels pending async on close         */
     GHashTable *filters;
@@ -1977,6 +1980,103 @@ static void view_load_header_add(KWView *v, JSCValue *entry, GPtrArray *bodies)
     g_ptr_array_add(v->load_headers, value);
 }
 
+static void resource_request_fail(gpointer data)
+{
+    WebKitURISchemeRequest *request = data;
+    GError *error;
+
+    error = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "no resource from Kodi");
+    webkit_uri_scheme_request_finish_error(request, error);
+    g_error_free(error);
+    g_object_unref(request);
+}
+
+static KWView *view_of_web_view(WebKitWebView *web_view)
+{
+    GHashTableIter it;
+    gpointer value;
+    KWView *v;
+
+    g_hash_table_iter_init(&it, g_views);
+    while (g_hash_table_iter_next(&it, NULL, &value)) {
+        v = value;
+        if (v->web_view == web_view)
+            return v;
+    }
+    return NULL;
+}
+
+static gboolean view_owns_scheme(KWView *v, const char *scheme)
+{
+    guint i;
+
+    for (i = 0; i < v->owned_schemes->len; i++)
+        if (!g_ascii_strcasecmp(v->owned_schemes->pdata[i], scheme))
+            return TRUE;
+    return FALSE;
+}
+
+/* the engine asks the context, shared by every view, so the view's owner is looked up here */
+static void on_scheme_request(WebKitURISchemeRequest *request, gpointer user_data)
+{
+    WebKitWebView *web_view = webkit_uri_scheme_request_get_web_view(request);
+    const char *scheme = webkit_uri_scheme_request_get_scheme(request);
+    KWView *v = view_of_web_view(web_view);
+    JSCValue *body;
+    gint64 *id;
+
+    (void)user_data;
+    if (!v || !v->binding || !view_owns_scheme(v, scheme)) {
+        resource_request_fail(g_object_ref(request));
+        return;
+    }
+    body = kw_channel_view_object(v->view);
+    kw_channel_set_string(body, "url", webkit_uri_scheme_request_get_uri(request));
+    id = g_new(gint64, 1);
+    *id = (gint64)kw_channel_request("channel.resource", body, NULL);
+    g_hash_table_insert(v->resource_requests, id, g_object_ref(request));
+    g_object_unref(body);
+}
+
+/* RFC 3986 section 3.1 */
+static gboolean scheme_valid(const char *scheme)
+{
+    const char *p;
+
+    if (!scheme || !g_ascii_isalpha(*scheme))
+        return FALSE;
+    for (p = scheme; *p; p++)
+        if (!g_ascii_isalnum(*p) && *p != '+' && *p != '-' && *p != '.')
+            return FALSE;
+    return TRUE;
+}
+
+static void view_owned_scheme_add(KWView *v, JSCValue *entry, GPtrArray *bodies)
+{
+    char *scheme;
+    char *lower;
+
+    (void)bodies;
+    scheme = jsc_value_is_string(entry) ? jsc_value_to_string(entry) : NULL;
+    if (!scheme_valid(scheme)) {
+        g_warning("view %s: ignoring an owned scheme that is no URI scheme", v->profile);
+        g_free(scheme);
+        return;
+    }
+    lower = g_ascii_strdown(scheme, -1);
+    g_free(scheme);
+    /* a scheme stays registered: WebKit offers no way to unregister one */
+    if (!g_hash_table_contains(g_schemes, lower)) {
+        webkit_web_context_register_uri_scheme(webkit_web_context_get_default(), lower,
+                                               on_scheme_request, NULL, NULL);
+        /* Kodi serves it, and a page served over https may embed its frames */
+        webkit_security_manager_register_uri_scheme_as_secure(
+            webkit_web_context_get_security_manager(webkit_web_context_get_default()), lower);
+        g_hash_table_add(g_schemes, g_strdup(lower));
+    }
+    g_ptr_array_add(v->owned_schemes, lower);
+}
+
 static void view_setup_apply(KWView *v, JSCValue *setup, GPtrArray *bodies)
 {
     char *user_agent;
@@ -1994,6 +2094,7 @@ static void view_setup_apply(KWView *v, JSCValue *setup, GPtrArray *bodies)
     setup_each(v, setup, "documentStartScripts", view_script_add, bodies);
     setup_each(v, setup, "contentFilters", view_content_filter_add, bodies);
     setup_each(v, setup, "contentFilterLists", view_content_filter_list_add, bodies);
+    setup_each(v, setup, "ownedSchemes", view_owned_scheme_add, bodies);
 }
 
 static void view_url_load(KWView *v, const char *url)
@@ -2039,6 +2140,8 @@ static void view_free(gpointer data)
         kodi_bridge_view_v1_destroy(v->binding);
     g_hash_table_destroy(v->page_requests);
     g_hash_table_destroy(v->document_requests);
+    g_hash_table_destroy(v->resource_requests);
+    g_ptr_array_unref(v->owned_schemes);
     g_free(v->page_request_prompt);
     if (v->web_view) {
         g_signal_handlers_disconnect_by_data(webkit_web_view_get_wpe_view(v->web_view), v);
@@ -2346,6 +2449,9 @@ static KWView *view_new(guint view, const char *profile)
                                              page_request_close);
     v->document_requests = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free,
                                                  document_request_free);
+    v->owned_schemes = g_ptr_array_new_with_free_func(g_free);
+    v->resource_requests = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free,
+                                                 resource_request_fail);
     v->cancellable = g_cancellable_new();
     return v;
 }
@@ -2888,6 +2994,59 @@ static void op_channel_document(guint64 id, JSCValue *body, GPtrArray *bodies)
     document_request_free(r);
 }
 
+static gboolean resource_finish(WebKitURISchemeRequest *request, JSCValue *resource,
+    GPtrArray *bodies)
+{
+    GBytes *content = kw_value_body(resource, "body", bodies);
+    char *content_type = NULL;
+    GInputStream *stream;
+    char *mime_type;
+    char *charset;
+
+    if (!content)
+        return FALSE;
+    kw_value_string(resource, "mimeType", &mime_type);
+    kw_value_string(resource, "charset", &charset);
+    if (mime_type && *mime_type && charset && *charset)
+        content_type = g_strdup_printf("%s; charset=%s", mime_type, charset);
+    else if (mime_type && *mime_type)
+        content_type = g_strdup(mime_type);
+
+    stream = g_memory_input_stream_new_from_bytes(content);
+    webkit_uri_scheme_request_finish(request, stream, (gint64)g_bytes_get_size(content),
+                                     content_type);
+    g_object_unref(stream);
+    g_free(content_type);
+    g_free(mime_type);
+    g_free(charset);
+    return TRUE;
+}
+
+static void op_channel_resource(guint64 id, JSCValue *body, GPtrArray *bodies)
+{
+    WebKitURISchemeRequest *request;
+    KWView *v = view_of(body);
+    gint64 key = (gint64)id;
+    JSCValue *resource;
+    gpointer stolen;
+
+    if (!v)
+        return;
+    if (!g_hash_table_steal_extended(v->resource_requests, &key, &stolen, (gpointer *)&request)) {
+        g_message("view %u: ignoring the answer to resource request %" G_GUINT64_FORMAT
+                  ", which is not pending", v->view, id);
+        return;
+    }
+    g_free(stolen);
+
+    resource = kw_value_member(body, "resource");
+    if (resource && resource_finish(request, resource, bodies))
+        g_object_unref(request);
+    else
+        resource_request_fail(request);
+    g_clear_object(&resource);
+}
+
 static void op_profile_clear(guint64 id, JSCValue *body, GPtrArray *bodies)
 {
     char *profile;
@@ -2991,6 +3150,7 @@ static const KWOperation kw_operations[] = {
     { KW_CHANNEL_EVENT, "channel.script", op_channel_script },
     { KW_CHANNEL_REPLY, "channel.page", op_channel_page },
     { KW_CHANNEL_REPLY, "channel.document", op_channel_document },
+    { KW_CHANNEL_REPLY, "channel.resource", op_channel_resource },
     { KW_CHANNEL_EVENT, "profile.clear", op_profile_clear },
     { KW_CHANNEL_EVENT, "filter.list", op_filter_list },
     { KW_CHANNEL_EVENT, "filter.remove", op_filter_remove },
@@ -3059,6 +3219,7 @@ static void activate(GApplication *application, gpointer user_data)
     g_views = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, view_free);
     g_sessions = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, profile_session_free);
     g_clearing = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, clear_free);
+    g_schemes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     g_signal_connect(g_network_monitor_get_default(), "network-changed",
                      G_CALLBACK(on_network_changed), NULL);
     kw_choose_disk_cache();
