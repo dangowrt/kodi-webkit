@@ -2562,6 +2562,21 @@ static void op_navigation_stop(guint64 id, JSCValue *body, GPtrArray *bodies)
         webkit_web_view_stop_loading(v->web_view);
 }
 
+static void op_channel_script(guint64 id, JSCValue *body, GPtrArray *bodies)
+{
+    GBytes *script = kw_value_body(body, "script", bodies);
+    KWView *v = view_of(body);
+    char *text;
+
+    (void)id;
+    if (!v || !script)
+        return;
+    text = kw_body_text(script);
+    webkit_web_view_evaluate_javascript(v->web_view, text, -1, NULL, NULL, v->cancellable, NULL,
+                                        NULL);
+    g_free(text);
+}
+
 static void op_profile_clear(guint64 id, JSCValue *body, GPtrArray *bodies)
 {
     char *profile;
@@ -2662,6 +2677,7 @@ static const KWOperation kw_operations[] = {
     { KW_CHANNEL_EVENT, "navigation.forward", op_navigation_forward },
     { KW_CHANNEL_EVENT, "navigation.reload", op_navigation_reload },
     { KW_CHANNEL_EVENT, "navigation.stop", op_navigation_stop },
+    { KW_CHANNEL_EVENT, "channel.script", op_channel_script },
     { KW_CHANNEL_EVENT, "profile.clear", op_profile_clear },
     { KW_CHANNEL_EVENT, "filter.list", op_filter_list },
     { KW_CHANNEL_EVENT, "filter.remove", op_filter_remove },
