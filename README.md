@@ -1,8 +1,28 @@
 # kodi-webkit
 
-`kodi-webview`, a WPE WebKit client for Kodi's web app support. Kodi
-starts it as a Wayland client and drives its pages over the
-`kodi_web_v1` protocol (`protocol/`, MIT, from Kodi).
+`kodi-webview`, a WPE WebKit client for Kodi's web views, such as HbbTV
+applications and web apps. Kodi starts it as a Wayland client and drives
+its pages over the web channel that Kodi's `kodi_bridge_v1` protocol
+carries (`protocol/`, MIT, from Kodi). The messages of the channel are
+those of Kodi's `xbmc/web/WebChannel.h`, and these besides:
+
+- Kodi to the client: in the setup of `view.open`, `uplink`,
+  `softwareVideoDecoding`, `contentFilters` (`[{name, list}]`) and
+  `contentFilterLists` (`[name]`); `navigation.back`, `navigation.forward`,
+  `navigation.reload` and `navigation.stop` (`view`); `filter.list` (`name`,
+  `list`), `filter.remove` (`name`), `profile.clear` (`profile`) and
+  `engine.layoutDirection` (`rightToLeft`).
+- The client to Kodi: `navigation.url` (`view`, `url`), `navigation.title`
+  (`view`, `title`), `navigation.progress` (`view`, `percent`),
+  `navigation.state` (`view`, `canGoBack`, `canGoForward`), `navigation.error`
+  (`view`, `code`, `message`), `view.favicon` (`view`, `width`, `height`,
+  `stride`, `pixels`, premultiplied ARGB8888), `view.exit` (`view`),
+  `media.state` (`view`, `video`, `audio`, `paused`), `input.textField`
+  (`view`, `text`), `filter.prepared` (`name`, `prepared`), `filter.progress`
+  (`name`, `stage`, `done`, `total`) and `profile.cleared` (`profile`).
+
+The views of a storage profile share its network session; a view that
+names no profile gets `default`, which keeps nothing across runs.
 
 Build with `make` and `make install`; needs WPE WebKit 2.x, wayland-client
 and GStreamer.

@@ -26,22 +26,26 @@ VSINK_DEPS := gstreamer-1.0 gstreamer-video-1.0 gstreamer-allocators-1.0
 VSINK_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(VSINK_DEPS))
 VSINK_LIBS := $(shell $(PKG_CONFIG) --libs $(VSINK_DEPS))
 
-GENERATED := kodi-web-v1-client-protocol.h kodi-web-v1-protocol.c
+GENERATED := kodi-bridge-v1-client-protocol.h kodi-bridge-v1-protocol.c
 
 all: kodi-webview kodi-webview-filter libgstkodiaudiosink.so libgstkodivideosink.so
 
-kodi-webview: kodi-webview.o kodi-web-v1-protocol.o
-	$(CC) $(CFLAGS) -o $@ kodi-webview.o kodi-web-v1-protocol.o $(LDFLAGS) $(DEPS_LIBS)
+kodi-webview: kodi-webview.o channel.o kodi-bridge-v1-protocol.o
+	$(CC) $(CFLAGS) -o $@ kodi-webview.o channel.o kodi-bridge-v1-protocol.o $(LDFLAGS) $(DEPS_LIBS)
 
-kodi-webview.o: kodi-webview.c protocol/kodi-web-audio.h protocol/kodi-web-video.h $(GENERATED)
+kodi-webview.o: kodi-webview.c channel.h protocol/kodi-web-audio.h protocol/kodi-web-video.h \
+		$(GENERATED)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPS_CFLAGS) -I. \
 		-DKW_FILTER_HELPER='"$(LIBEXECDIR)/kodi-webview-filter"' \
 		-DKW_SCRIPT_DIR='"$(SCRIPTDIR)"' \
 		$(if $(WIDEVINE_PRELOAD),-DKW_WIDEVINE_PRELOAD='"$(WIDEVINE_PRELOAD)"') \
 		-c -o $@ kodi-webview.c
 
-kodi-web-v1-protocol.o: kodi-web-v1-protocol.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPS_CFLAGS) -I. -c -o $@ kodi-web-v1-protocol.c
+channel.o: channel.c channel.h $(GENERATED)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPS_CFLAGS) -I. -c -o $@ channel.c
+
+kodi-bridge-v1-protocol.o: kodi-bridge-v1-protocol.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPS_CFLAGS) -I. -c -o $@ kodi-bridge-v1-protocol.c
 
 kodi-webview-filter: kodi-webview-filter.o filter-convert.o
 	$(CC) $(CFLAGS) -o $@ kodi-webview-filter.o filter-convert.o $(LDFLAGS) $(FILTER_LIBS)
@@ -64,10 +68,10 @@ libgstkodivideosink.so: kodivideosink.o
 kodivideosink.o: kodivideosink.c protocol/kodi-web-video.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC $(VSINK_CFLAGS) -I. -c -o $@ kodivideosink.c
 
-kodi-web-v1-client-protocol.h: protocol/kodi-web-v1.xml
+kodi-bridge-v1-client-protocol.h: protocol/kodi-bridge-v1.xml
 	$(WAYLAND_SCANNER) client-header $< $@
 
-kodi-web-v1-protocol.c: protocol/kodi-web-v1.xml
+kodi-bridge-v1-protocol.c: protocol/kodi-bridge-v1.xml
 	$(WAYLAND_SCANNER) private-code $< $@
 
 install: all

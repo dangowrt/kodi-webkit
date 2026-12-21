@@ -2,26 +2,22 @@
 /*
  * Copyright (C) 2026 Daniel Golle <daniel@makrotopia.org>
  *
- * kodi-webview: engine-side WPEWebKit client for Kodi's WebPlayer.
+ * kodi-webview: engine-side WPEWebKit client for Kodi's web views.
  *
- * Implements the client side of the kodi_web_v1 Wayland protocol
- * (protocol/kodi-web-v1.xml). Built on the WPE GLib API with the
- * WPEPlatform Wayland backend.
+ * Speaks Kodi's web channel over the kodi_bridge_v1 Wayland protocol
+ * (protocol/kodi-bridge-v1.xml, channel.h). Built on the WPE GLib API with
+ * the WPEPlatform Wayland backend.
  *
  * Runtime model: Kodi spawns this binary with NO arguments, environment
  * WPE_PLATFORM=wayland and an inherited WAYLAND_SOCKET. The browser is the
- * Wayland client. View state reports (url_changed, title_changed, favicon,
- * load_progress, navigation_state, error, exit, media_state,
- * text_field_activated, destroy) are
- * client-to-compositor REQUESTS; the compositor's commands (want_view,
- * content_filter_list, remove_content_filter_list on the manager;
- * set_user_agent, add_user_script, add_content_filter,
- * add_content_filter_list, load_url, navigate, set_active, close on the
- * view) are EVENTS this client handles.
+ * Wayland client. Kodi names every view by a number of its own; a view's
+ * surface is bound to that number with create_view, and everything else,
+ * Kodi's commands as well as what the views report, travels as messages
+ * of the channel (kw_operations below, and the kw_channel_event() calls).
  *
  * Wayland integration: WPE owns the wl_display. We fetch it with
  * wpe_display_wayland_get_wl_display(), create our OWN wl_registry on it to
- * find and bind kodi_web_manager_v1, and do our own roundtrip. We never
+ * find and bind kodi_bridge_manager_v1, and do our own roundtrip. We never
  * touch WPE's own registry. The manager/view proxies live on WPE's default
  * event queue and are dispatched by WPE's existing GLib main-loop
  * integration; we flush explicitly after sending requests.
@@ -33,7 +29,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <unistd.h>
 
 #include <gio/gio.h>
@@ -47,7 +42,8 @@
 #include <wpe/wpe-platform.h>
 #include <wpe/wayland/wpe-wayland.h>
 
-#include "kodi-web-v1-client-protocol.h"
+#include "channel.h"
+#include "kodi-bridge-v1-client-protocol.h"
 #include "protocol/kodi-web-audio.h"
 #include "protocol/kodi-web-video.h"
 
@@ -58,6 +54,8 @@
 #define KW_FILTER_FILE_PREFIX "ContentRuleList-"
 #define KW_FILTER_INDEX_GROUP "filters"
 #define KW_PROFILE_MAX 255
+/* keeps nothing across runs; a view that names no profile gets it */
+#define KW_PROFILE_EPHEMERAL "default"
 /* data-directory, cache-directory, disk-cache-enabled, uplink */
 #define KW_SESSION_PROPERTIES_MAX 4
 /* 48 dp at 160 dp per inch, a fingertip: a finger laid against the edge starts inside it */
@@ -74,13 +72,10 @@
 static GApplication *g_app = NULL;
 static WPEDisplay *g_display = NULL;
 static struct wl_display *g_wl_display = NULL;
-static struct wl_registry *g_registry = NULL;
-static struct kodi_web_manager_v1 *g_manager = NULL;
-static uint32_t g_manager_name = 0;
 static gboolean g_right_to_left = FALSE;
-static GHashTable *g_views = NULL;   /* profile id (char*, verbatim) -> KWView* */
+static GHashTable *g_views = NULL;   /* Kodi's view number -> KWView* */
+static GHashTable *g_sessions = NULL;   /* profile id -> WebKitNetworkSession* */
 static GHashTable *g_clearing = NULL;   /* profile id -> KWClear* */
-static guint g_view_serial = 0;
 
 static WebKitUserContentFilterStore *g_filter_store = NULL;
 static char *g_filter_dir = NULL;
@@ -101,24 +96,36 @@ static WebKitColor g_transparent = { 0.0, 0.0, 0.0, 0.0 };
 /* Per-view state                                                      */
 /* ------------------------------------------------------------------ */
 
+/* a view.open that waits for its profile's storage to be cleared */
 typedef struct {
-    char *profile;
-    WebKitNetworkSession *session;
-    gboolean wanted;
-    char *uplink;
-} KWClear;
+    guint view;
+    JSCValue *setup;
+    GPtrArray *bodies;
+} KWOpen;
 
 typedef struct {
     char *profile;
-    guint serial;
-    gboolean ephemeral;            /* profile "default": no on-disk state    */
+    WebKitNetworkSession *session;
+    GQueue opens;
+} KWClear;
+
+typedef struct {
+    WebKitNetworkSession *session;
+    char *uplink;
+    guint views;
+} KWSession;
+
+typedef struct {
+    guint view;                    /* Kodi's number of the view              */
+    char *profile;
 
     WebKitNetworkSession *session;
     WebKitSettings *settings;
     WebKitUserContentManager *ucm;
     WebKitWebView *web_view;
 
-    struct kodi_web_view_v1 *proxy;
+    struct kodi_bridge_view_v1 *binding;
+    GPtrArray *load_headers;        /* name, value, ... for navigation.load   */
 
     GCancellable *cancellable;      /* cancels pending async on close         */
     GHashTable *filters;
@@ -167,8 +174,6 @@ typedef struct {
 
 #define KW_MEDIA_WORLD "kodi-media"
 #define KW_KEYBOARD_WORLD "kodi-keyboard"
-/* the 4096 bytes of a Wayland message, less room for its header, as zwp_text_input_v3 has it */
-#define KW_FIELD_TEXT_MAX 4000
 
 typedef struct {
     const char *file;
@@ -185,10 +190,23 @@ static const KWScript kw_scripts[] = {
     { "keyboard.js", WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, KW_KEYBOARD_WORLD },
 };
 
-static void kw_flush(void)
+/* an event of the view that carries nothing but the view */
+static void view_event(KWView *v, const char *op)
 {
-    if (g_wl_display)
-        wl_display_flush(g_wl_display);
+    JSCValue *body = kw_channel_view_object(v->view);
+
+    kw_channel_event(op, body, NULL);
+    g_object_unref(body);
+}
+
+static void view_error(KWView *v, const char *code, const char *message)
+{
+    JSCValue *body = kw_channel_view_object(v->view);
+
+    kw_channel_set_string(body, "code", code);
+    kw_channel_set_string(body, "message", message);
+    kw_channel_event("navigation.error", body, NULL);
+    g_object_unref(body);
 }
 
 /* ------------------------------------------------------------------ */
@@ -370,68 +388,31 @@ static gboolean ua_is_valid(const char *s)
 }
 
 /* ------------------------------------------------------------------ */
-/* Favicon wl_shm buffer                                               */
+/* Favicon                                                             */
 /* ------------------------------------------------------------------ */
-
-typedef struct {
-    void *data;
-    size_t size;
-} KWFaviconBuffer;
-
-/* Anonymous, unlinked backing file for a wl_shm pool. */
-static int kw_create_shm_file(size_t size)
-{
-    const char *dir = g_getenv("XDG_RUNTIME_DIR");
-    if (!dir || !*dir)
-        dir = "/tmp";
-    char *tmpl = g_build_filename(dir, "kodi-webview-shm-XXXXXX", NULL);
-    int fd = g_mkstemp(tmpl);
-    if (fd >= 0) {
-        unlink(tmpl);
-        if (ftruncate(fd, (off_t)size) != 0) {
-            close(fd);
-            fd = -1;
-        }
-    }
-    g_free(tmpl);
-    return fd;
-}
-
-static void favicon_buffer_release(void *data, struct wl_buffer *buffer)
-{
-    KWFaviconBuffer *fb = data;
-    wl_buffer_destroy(buffer);
-    if (fb) {
-        if (fb->data && fb->data != MAP_FAILED)
-            munmap(fb->data, fb->size);
-        g_free(fb);
-    }
-}
-
-static const struct wl_buffer_listener favicon_buffer_listener = {
-    favicon_buffer_release
-};
 
 /*
  * WebKitImage pixels are premultiplied 32-bit ARGB (Skia kBGRA_8888, i.e.
- * cairo ARGB32 layout): byte order B,G,R,A on little-endian, which is exactly
- * what WL_SHM_FORMAT_ARGB8888 means, so the bytes copy across unchanged.
+ * cairo ARGB32 layout): byte order B,G,R,A on little-endian, the layout of
+ * DRM_FORMAT_ARGB8888, which view.favicon carries.
  *
  * Ownership: `bytes` is borrowed. webkit_image_as_bytes() is (transfer none)
  * (it returns the WebKitImage's own GBytes), and webkit_image_list_get() is
  * (transfer none) (the list owns the image). We therefore never unref either.
  */
-static void send_favicon_buffer(KWView *v, WebKitImage *image, GBytes *bytes)
+static void send_favicon(KWView *v, WebKitImage *image, GBytes *bytes)
 {
-    struct wl_shm *shm = wpe_display_wayland_get_wl_shm(WPE_DISPLAY_WAYLAND(g_display));
-    if (!shm) {
-        g_message("favicon: %s send aborted: no wl_shm on the display", v->profile);
-        return;
-    }
-
-    int width = webkit_image_get_width(image);
-    int height = webkit_image_get_height(image);
     guint stride = webkit_image_get_stride(image);
+    int height = webkit_image_get_height(image);
+    int width = webkit_image_get_width(image);
+    GPtrArray *bodies = NULL;
+    const guint8 *src;
+    gsize src_len = 0;
+    size_t min_src;
+    JSCValue *body;
+    guint8 *pixels;
+    size_t size;
+
     if (width <= 0 || height <= 0 || stride < (guint)width * 4) {
         g_message("favicon: %s send aborted: bad geometry %dx%d stride %u",
             v->profile, width, height, stride);
@@ -440,58 +421,31 @@ static void send_favicon_buffer(KWView *v, WebKitImage *image, GBytes *bytes)
 
     /*
      * webkit_image_as_bytes() returns Skia's SkPixmap::computeByteSize(), which
-     * is (height-1)*stride + width*4, i.e. the last row is not padded. The wl_shm
-     * pool, however, must be stride*height so the compositor can address every
-     * row at row*stride. Size the pool to stride*height, require the source to
-     * hold at least the computed minimum, and copy only the bytes we have; the
-     * trailing pad of the last row stays zero.
+     * is (height-1)*stride + width*4, i.e. the last row is not padded. Kodi
+     * addresses every row at row*stride, so the body holds stride*height bytes,
+     * the source at least the computed minimum, and the trailing pad of the
+     * last row stays zero.
      */
-    gsize src_len = 0;
-    const guint8 *src = g_bytes_get_data(bytes, &src_len);
-    size_t pool_size = (size_t)stride * (size_t)height;
-    size_t min_src = (size_t)(height - 1) * stride + (size_t)width * 4;
-    if (!src || src_len < min_src) {
-        g_message("favicon: %s send aborted: short pixel buffer %zu < %zu",
-            v->profile, (size_t)src_len, min_src);
+    src = g_bytes_get_data(bytes, &src_len);
+    size = (size_t)stride * (size_t)height;
+    min_src = (size_t)(height - 1) * stride + (size_t)width * 4;
+    if (!src || src_len < min_src || src_len > size) {
+        g_message("favicon: %s send aborted: %zu bytes of pixels, %zu to %zu expected",
+            v->profile, (size_t)src_len, min_src, size);
         return;
     }
+    pixels = g_malloc0(size);
+    memcpy(pixels, src, src_len);
 
-    int fd = kw_create_shm_file(pool_size);
-    if (fd < 0) {
-        g_message("favicon: %s send aborted: shm file failed: %s",
-            v->profile, g_strerror(errno));
-        return;
-    }
-
-    void *map = mmap(NULL, pool_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (map == MAP_FAILED) {
-        g_message("favicon: %s send aborted: mmap failed: %s", v->profile, g_strerror(errno));
-        close(fd);
-        return;
-    }
-    memcpy(map, src, src_len);
-
-    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, (int32_t)pool_size);
-    struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, width, height,
-        (int32_t)stride, WL_SHM_FORMAT_ARGB8888);
-    wl_shm_pool_destroy(pool);
-    close(fd);
-
-    if (!buffer) {
-        g_message("favicon: %s send aborted: wl_buffer creation failed", v->profile);
-        munmap(map, pool_size);
-        return;
-    }
-
-    KWFaviconBuffer *fb = g_new0(KWFaviconBuffer, 1);
-    fb->data = map;
-    fb->size = pool_size;
-    wl_buffer_add_listener(buffer, &favicon_buffer_listener, fb);
-
-    kodi_web_view_v1_favicon(v->proxy, buffer);
-    kw_flush();
-    g_message("favicon: %s issued favicon(wl_buffer) %dx%d stride %u, flushed",
-        v->profile, width, height, stride);
+    body = kw_channel_view_object(v->view);
+    kw_channel_set_number(body, "width", width);
+    kw_channel_set_number(body, "height", height);
+    kw_channel_set_number(body, "stride", stride);
+    kw_channel_set_body(body, "pixels", &bodies, g_bytes_new_take(pixels, size));
+    kw_channel_event("view.favicon", body, bodies);
+    g_object_unref(body);
+    g_ptr_array_unref(bodies);
+    g_message("favicon: %s sent %dx%d stride %u", v->profile, width, height, stride);
 }
 
 #define KW_URI_UNPARSABLE "(unparsable URI)"
@@ -548,7 +502,7 @@ static void favicon_list_send(KWView *v, WebKitImageList *list)
     g_message("favicon: %s %s -> %zu icon(s), sending %dx%d", v->profile, uri, (size_t)n,
               webkit_image_get_width(image), webkit_image_get_height(image));
     g_free(uri);
-    send_favicon_buffer(v, image, bytes);
+    send_favicon(v, image, bytes);
 }
 
 /* Icon loads cancelled by a navigation notify under the provisional URI. */
@@ -565,12 +519,20 @@ static void on_notify_page_icons(WebKitWebView *view, GParamSpec *pspec, gpointe
 /* WebKit signals -> protocol requests                                 */
 /* ------------------------------------------------------------------ */
 
+static void view_url_event(KWView *v, const char *op, const char *url)
+{
+    JSCValue *body = kw_channel_view_object(v->view);
+
+    kw_channel_set_string(body, "url", url);
+    kw_channel_event(op, body, NULL);
+    g_object_unref(body);
+}
+
 static void url_report(KWView *v, const char *uri)
 {
     g_free(v->current_url);
     v->current_url = g_strdup(uri ? uri : "");
-    kodi_web_view_v1_url_changed(v->proxy, v->current_url);
-    kw_flush();
+    view_url_event(v, "navigation.url", v->current_url);
 }
 
 static void on_notify_uri(WebKitWebView *view, GParamSpec *pspec, gpointer user_data)
@@ -587,6 +549,7 @@ static void media_state_send(KWView *v, gboolean force)
 {
     gboolean playing = v->playing_audio;
     GHashTableIter it;
+    JSCValue *body;
     guint bits = 0;
     gpointer value;
 
@@ -603,11 +566,14 @@ static void media_state_send(KWView *v, gboolean force)
     if (!force && (v->media_sent & KW_MEDIA_SENT) && (v->media_sent & ~KW_MEDIA_SENT) == bits)
         return;
     v->media_sent = bits | KW_MEDIA_SENT;
-    if (!v->proxy)
+    if (!v->binding)
         return;
-    kodi_web_view_v1_media_state(v->proxy, !!(bits & KW_MEDIA_VIDEO), !!(bits & KW_MEDIA_AUDIO),
-                                 !(bits & KW_MEDIA_PLAYING));
-    kw_flush();
+    body = kw_channel_view_object(v->view);
+    kw_channel_set_boolean(body, "video", !!(bits & KW_MEDIA_VIDEO));
+    kw_channel_set_boolean(body, "audio", !!(bits & KW_MEDIA_AUDIO));
+    kw_channel_set_boolean(body, "paused", !(bits & KW_MEDIA_PLAYING));
+    kw_channel_event("media.state", body, NULL);
+    g_object_unref(body);
 }
 
 static void media_reset(KWView *v)
@@ -669,14 +635,28 @@ static void view_retry(KWView *v)
     g_free(uri);
 }
 
+static void view_request_load(KWView *v, const char *url)
+{
+    WebKitURIRequest *request = webkit_uri_request_new(url);
+    SoupMessageHeaders *headers;
+    guint i;
+
+    /* NULL for a URL outside HTTP, whose requests carry no header */
+    headers = webkit_uri_request_get_http_headers(request);
+    for (i = 0; headers && i + 1 < v->load_headers->len; i += 2)
+        soup_message_headers_append(headers, v->load_headers->pdata[i],
+                                    v->load_headers->pdata[i + 1]);
+    webkit_web_view_load_request(v->web_view, request);
+    g_object_unref(request);
+}
+
 static void view_exit(KWView *v)
 {
-    if (v->exit_sent || !v->proxy)
+    if (v->exit_sent || !v->binding)
         return;
     v->exit_sent = TRUE;
     g_message("view %s: the page asks to leave", v->profile);
-    kodi_web_view_v1_exit(v->proxy);
-    kw_flush();
+    view_event(v, "view.exit");
 }
 
 static void on_kodi_message(WebKitUserContentManager *ucm, JSCValue *value, gpointer user_data)
@@ -698,17 +678,18 @@ static void on_keyboard_message(WebKitUserContentManager *ucm, JSCValue *value,
     gpointer user_data)
 {
     KWView *v = user_data;
+    JSCValue *body;
     char *text;
 
     (void)ucm;
-    if (!v->proxy || !jsc_value_is_string(value))
+    if (!v->binding || !jsc_value_is_string(value))
         return;
 
     text = jsc_value_to_string(value);
-    if (strlen(text) <= KW_FIELD_TEXT_MAX) {
-        kodi_web_view_v1_text_field_activated(v->proxy, text);
-        kw_flush();
-    }
+    body = kw_channel_view_object(v->view);
+    kw_channel_set_string(body, "text", text);
+    kw_channel_event("input.textField", body, NULL);
+    g_object_unref(body);
     g_free(text);
 }
 
@@ -720,20 +701,28 @@ static void on_close(WebKitWebView *view, gpointer user_data)
 
 static void on_notify_title(WebKitWebView *view, GParamSpec *pspec, gpointer user_data)
 {
-    (void)pspec;
-    KWView *v = user_data;
     const char *title = webkit_web_view_get_title(view);
-    kodi_web_view_v1_title_changed(v->proxy, title ? title : "");
-    kw_flush();
+    KWView *v = user_data;
+    JSCValue *body;
+
+    (void)pspec;
+    body = kw_channel_view_object(v->view);
+    kw_channel_set_string(body, "title", title);
+    kw_channel_event("navigation.title", body, NULL);
+    g_object_unref(body);
 }
 
 static void on_notify_progress(WebKitWebView *view, GParamSpec *pspec, gpointer user_data)
 {
-    (void)pspec;
+    double progress = webkit_web_view_get_estimated_load_progress(view);
     KWView *v = user_data;
-    gdouble p = webkit_web_view_get_estimated_load_progress(view);
-    kodi_web_view_v1_load_progress(v->proxy, (uint32_t)(p * 100.0));
-    kw_flush();
+    JSCValue *body;
+
+    (void)pspec;
+    body = kw_channel_view_object(v->view);
+    kw_channel_set_number(body, "percent", (guint)(progress * 100.0));
+    kw_channel_event("navigation.progress", body, NULL);
+    g_object_unref(body);
 }
 
 /* The engine's error page for a failed load commits under the failing URI. */
@@ -744,9 +733,20 @@ static void load_committed(KWView *v, const char *uri)
     if (error_page)
         v->retry_uri = g_steal_pointer(&v->failed_uri);
     g_clear_pointer(&v->failed_uri, g_free);
+    view_url_event(v, "navigation.document", uri ? uri : "");
     media_reset(v);
     if (!error_page)
         url_report(v, uri);
+}
+
+static void navigation_state_send(KWView *v)
+{
+    JSCValue *body = kw_channel_view_object(v->view);
+
+    kw_channel_set_boolean(body, "canGoBack", webkit_web_view_can_go_back(v->web_view));
+    kw_channel_set_boolean(body, "canGoForward", webkit_web_view_can_go_forward(v->web_view));
+    kw_channel_event("navigation.state", body, NULL);
+    g_object_unref(body);
 }
 
 static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event, gpointer user_data)
@@ -768,9 +768,7 @@ static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event, gpointer
 
     if (event == WEBKIT_LOAD_COMMITTED || event == WEBKIT_LOAD_FINISHED) {
         v->load_provisional = FALSE;
-        kodi_web_view_v1_navigation_state(v->proxy,
-            webkit_web_view_can_go_back(view) ? 1 : 0,
-            webkit_web_view_can_go_forward(view) ? 1 : 0);
+        navigation_state_send(v);
     }
 
     if (event == WEBKIT_LOAD_FINISHED) {
@@ -778,7 +776,6 @@ static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event, gpointer
         v->crash_recovering = FALSE;     /* a load completed: recovery ok  */
         v->reload_started = FALSE;
     }
-    kw_flush();
 }
 
 static const char ERROR_PAGE_HEAD[] =
@@ -826,8 +823,7 @@ static gboolean on_load_failed(WebKitWebView *view, WebKitLoadEvent event,
         return TRUE;
 
     message = (error && error->message) ? error->message : "load failed";
-    kodi_web_view_v1_error(v->proxy, KODI_WEB_VIEW_V1_ERROR_CODE_LOAD_FAILED, message);
-    kw_flush();
+    view_error(v, "loadFailed", message);
 
     /* no error page for these, as in the engine's own handler */
     if (g_error_matches(error, WEBKIT_MEDIA_ERROR, WEBKIT_MEDIA_ERROR_WILL_HANDLE_LOAD) ||
@@ -846,10 +842,7 @@ static gboolean on_load_failed_tls(WebKitWebView *view, const char *failing_uri,
     (void)failing_uri;
     (void)certificate;
     (void)errors;
-    KWView *v = user_data;
-    kodi_web_view_v1_error(v->proxy, KODI_WEB_VIEW_V1_ERROR_CODE_TLS_FAILED,
-        "TLS handshake or certificate check failed");
-    kw_flush();
+    view_error(user_data, "tlsFailed", "TLS handshake or certificate check failed");
     return TRUE;    /* handled: do not also emit a generic load_failed */
 }
 
@@ -909,11 +902,10 @@ static void on_web_process_terminated(WebKitWebView *view,
 
     v->crash_recovering = TRUE;
     v->reload_started = FALSE;
-    kodi_web_view_v1_error(v->proxy, KODI_WEB_VIEW_V1_ERROR_CODE_ENGINE_CRASHED, text);
+    view_error(v, "engineCrashed", text);
     g_hash_table_remove_all(v->media_frames);
     v->playing_audio = FALSE;
     media_state_send(v, FALSE);
-    kw_flush();
 
     /* Recover in place: reload the current URL. url_changed follows from
      * the load. */
@@ -927,31 +919,6 @@ static void on_web_process_terminated(WebKitWebView *view,
 /* View event handlers (compositor -> client)                          */
 /* ------------------------------------------------------------------ */
 
-static gboolean read_fd_exactly(int fd, uint32_t size, char **out, gsize *out_len)
-{
-    *out = NULL;
-    *out_len = 0;
-    if (size == 0)
-        return TRUE;
-    char *buf = g_malloc(size);
-    gsize got = 0;
-    while (got < size) {
-        ssize_t n = read(fd, buf + got, size - got);
-        if (n < 0) {
-            if (errno == EINTR)
-                continue;
-            g_free(buf);
-            return FALSE;
-        }
-        if (n == 0)
-            break;          /* short read: fewer bytes than advertised */
-        got += (gsize)n;
-    }
-    *out = buf;
-    *out_len = got;
-    return TRUE;
-}
-
 static gboolean id_valid(const char *id)
 {
     const char *p;
@@ -964,11 +931,9 @@ static gboolean id_valid(const char *id)
     return TRUE;
 }
 
-static KWView *view_lookup(const char *profile, guint serial)
+static KWView *view_lookup(guint view)
 {
-    KWView *v = g_hash_table_lookup(g_views, profile);
-
-    return v && v->serial == serial ? v : NULL;
+    return g_hash_table_lookup(g_views, GUINT_TO_POINTER(view));
 }
 
 static gboolean filter_id_referenced(const char *id)
@@ -1097,7 +1062,7 @@ static void view_pending_done(KWView *v)
     url = v->pending_url;
     v->pending_url = NULL;
     if (!v->config_failed)
-        webkit_web_view_load_uri(v->web_view, url);
+        view_request_load(v, url);
     g_free(url);
 }
 
@@ -1108,8 +1073,7 @@ static void view_config_fail(KWView *v, const char *what)
     if (v->config_failed)
         return;
     v->config_failed = TRUE;
-    kodi_web_view_v1_error(v->proxy, KODI_WEB_VIEW_V1_ERROR_CODE_CONFIG_FAILED, what);
-    kw_flush();
+    view_error(v, "configFailed", what);
 }
 
 static gboolean view_filter_shared(KWView *v, const char *key, const char *id)
@@ -1143,8 +1107,7 @@ static void view_filter_replace(KWView *v, const char *key, WebKitUserContentFil
 }
 
 typedef struct {
-    char *profile;
-    guint serial;
+    guint view;
     char *key;
     char *id;
     guint generation;
@@ -1171,7 +1134,7 @@ static void on_filter_loaded(GObject *source, GAsyncResult *res, gpointer data)
 
     filter = webkit_user_content_filter_store_load_finish(WEBKIT_USER_CONTENT_FILTER_STORE(source),
                                                           res, &error);
-    v = view_lookup(load->profile, load->serial);
+    v = view_lookup(load->view);
     current = v && filter_load_current(v, load);
 
     if (current && filter) {
@@ -1190,7 +1153,6 @@ static void on_filter_loaded(GObject *source, GAsyncResult *res, gpointer data)
     g_clear_error(&error);
     if (v && load->counted)
         view_pending_done(v);
-    g_free(load->profile);
     g_free(load->key);
     g_free(load->id);
     g_free(load);
@@ -1201,8 +1163,7 @@ static void view_filter_load(KWView *v, const char *key, const char *id, guint g
 {
     FilterLoad *load = g_new0(FilterLoad, 1);
 
-    load->profile = g_strdup(v->profile);
-    load->serial = v->serial;
+    load->view = v->view;
     load->key = g_strdup(key);
     load->id = g_strdup(id);
     load->generation = generation;
@@ -1214,8 +1175,7 @@ static void view_filter_load(KWView *v, const char *key, const char *id, guint g
 }
 
 typedef struct {
-    char *profile;
-    guint serial;
+    guint view;                     /* the view of an app's filter, 0 for a list */
     char *name;
     guint generation;
     GBytes *list;
@@ -1233,7 +1193,6 @@ typedef struct {
 
 static void filter_job_free(FilterJob *job)
 {
-    g_free(job->profile);
     g_free(job->name);
     g_bytes_unref(job->list);
     g_clear_object(&job->proc);
@@ -1273,8 +1232,12 @@ static void list_waiters_resolve(const char *name, const char *id)
 
 static void list_report(const char *name, gboolean prepared)
 {
-    kodi_web_manager_v1_content_filter_list_prepared(g_manager, name, prepared);
-    kw_flush();
+    JSCValue *body = kw_channel_object();
+
+    kw_channel_set_string(body, "name", name);
+    kw_channel_set_boolean(body, "prepared", prepared);
+    kw_channel_event("filter.prepared", body, NULL);
+    g_object_unref(body);
 }
 
 static void list_prepared(FilterJob *job, const char *id, const char *why)
@@ -1316,7 +1279,7 @@ static void list_prepared(FilterJob *job, const char *id, const char *why)
 
 static void app_filter_compiled(FilterJob *job, const char *id, const char *why)
 {
-    KWView *v = view_lookup(job->profile, job->serial);
+    KWView *v = view_lookup(job->view);
     char *key;
 
     if (!v)
@@ -1341,7 +1304,7 @@ static void app_filter_compiled(FilterJob *job, const char *id, const char *why)
 
 static void filter_job_finish(FilterJob *job, const char *id, const char *why)
 {
-    if (job->profile)
+    if (job->view)
         app_filter_compiled(job, id, why);
     else
         list_prepared(job, id, why);
@@ -1353,7 +1316,7 @@ static gboolean filter_job_awaited(FilterJob *job)
     gpointer value;
     KWView *v;
 
-    if (job->profile)
+    if (job->view)
         return TRUE;
     if (GPOINTER_TO_UINT(g_hash_table_lookup(g_list_gen, job->name)) != job->generation)
         return FALSE;
@@ -1425,8 +1388,10 @@ static char *filter_job_log(FilterJob *job, GBytes *err)
     for (i = 0; lines[i]; i++) {
         if (!*lines[i])
             continue;
-        g_message("filter %s%s%s: %s", job->profile ? job->profile : "list",
-                  job->profile ? "/" : " ", job->name, lines[i]);
+        if (job->view)
+            g_message("filter of view %u %s: %s", job->view, job->name, lines[i]);
+        else
+            g_message("filter list %s: %s", job->name, lines[i]);
         g_free(last);
         last = g_strdup(lines[i]);
     }
@@ -1477,27 +1442,28 @@ static gboolean filter_id_valid(const char *id)
 
 static void filter_job_progress(FilterJob *job, char **fields)
 {
+    JSCValue *body;
     guint64 total;
     guint64 done;
-    guint stage;
 
-    if (job->profile || job->abandoned ||
+    if (job->view || job->abandoned ||
         GPOINTER_TO_UINT(g_hash_table_lookup(g_list_gen, job->name)) != job->generation)
         return;
 
-    if (!strcmp(fields[1], "convert"))
-        stage = KODI_WEB_MANAGER_V1_CONTENT_FILTER_LIST_STAGE_CONVERT;
-    else if (!strcmp(fields[1], "compile"))
-        stage = KODI_WEB_MANAGER_V1_CONTENT_FILTER_LIST_STAGE_COMPILE;
-    else
+    if (strcmp(fields[1], "convert") && strcmp(fields[1], "compile"))
         return;
 
     if (!g_ascii_string_to_unsigned(fields[2], 10, 0, G_MAXUINT32, &done, NULL) ||
         !g_ascii_string_to_unsigned(fields[3], 10, 0, G_MAXUINT32, &total, NULL))
         return;
 
-    kodi_web_manager_v1_content_filter_list_progress(g_manager, job->name, stage, done, total);
-    kw_flush();
+    body = kw_channel_object();
+    kw_channel_set_string(body, "name", job->name);
+    kw_channel_set_string(body, "stage", fields[1]);
+    kw_channel_set_number(body, "done", done);
+    kw_channel_set_number(body, "total", total);
+    kw_channel_event("filter.progress", body, NULL);
+    g_object_unref(body);
 }
 
 static void filter_job_line(FilterJob *job, const char *line)
@@ -1585,8 +1551,7 @@ static void filter_job_queue(KWView *v, const char *name, guint generation, GByt
 {
     FilterJob *job = g_new0(FilterJob, 1);
 
-    job->profile = v ? g_strdup(v->profile) : NULL;
-    job->serial = v ? v->serial : 0;
+    job->view = v ? v->view : 0;
     job->name = g_strdup(name);
     job->generation = generation;
     job->list = list;
@@ -1594,16 +1559,10 @@ static void filter_job_queue(KWView *v, const char *name, guint generation, GByt
     filter_jobs_next(filter_job_start);
 }
 
-static void view_set_user_agent(void *data, struct kodi_web_view_v1 *proxy,
-    const char *user_agent)
+static void view_user_agent_set(KWView *v, const char *user_agent)
 {
-    KWView *v = data;
-
-    (void)proxy;
-    if (!user_agent || !*user_agent) {
-        webkit_settings_set_user_agent(v->settings, NULL);
+    if (!user_agent || !*user_agent)
         return;
-    }
     if (!ua_is_valid(user_agent)) {
         g_warning("view %s: rejecting invalid user agent, keeping current: \"%s\"",
             v->profile, user_agent);
@@ -1724,103 +1683,100 @@ static void on_view_resized(WPEView *view, gpointer user_data)
     view_zoom_update(user_data);
 }
 
-static void view_set_viewport(void *data, struct kodi_web_view_v1 *proxy, uint32_t width,
-    uint32_t height)
+static void setup_each(KWView *v, JSCValue *setup, const char *key,
+    void (*each)(KWView *v, JSCValue *entry, GPtrArray *bodies), GPtrArray *bodies)
 {
-    KWView *v = data;
+    JSCValue *array = kw_value_member(setup, key);
+    guint n = kw_value_length(array);
+    JSCValue *entry;
+    guint i;
 
-    (void)proxy;
-    v->viewport_width = width;
-    v->viewport_height = height;
+    for (i = 0; i < n; i++) {
+        entry = jsc_value_object_get_property_at_index(array, i);
+        each(v, entry, bodies);
+        g_object_unref(entry);
+    }
+    g_clear_object(&array);
+}
+
+static void view_viewport_set(KWView *v, JSCValue *setup)
+{
+    guint64 height;
+    guint64 width;
+
+    kw_value_uint(setup, "viewportWidth", G_MAXUINT, &width);
+    kw_value_uint(setup, "viewportHeight", G_MAXUINT, &height);
+    v->viewport_width = (guint)width;
+    v->viewport_height = (guint)height;
     view_zoom_update(v);
 }
 
-static void view_set_software_video_decoding(void *data, struct kodi_web_view_v1 *proxy,
-    uint32_t allowed)
+static void view_software_decoding_set(KWView *v, JSCValue *setup)
 {
-    KWView *v = data;
+    gboolean allowed;
 
-    (void)proxy;
+    kw_value_boolean(setup, "softwareVideoDecoding", &allowed);
     webkit_settings_set_media_content_types_requiring_hardware_support(v->settings,
         allowed ? NULL : KW_HARDWARE_VIDEO_TYPES);
 }
 
-static void view_set_console_reporting(void *data, struct kodi_web_view_v1 *proxy,
-    uint32_t level)
+static void view_script_add(KWView *v, JSCValue *entry, GPtrArray *bodies)
 {
-    (void)data;
-    (void)proxy;
-    (void)level;
-}
-
-static void view_add_user_script(void *data, struct kodi_web_view_v1 *proxy,
-    const char *name, int32_t fd, uint32_t size)
-{
+    GBytes *source = kw_value_body(entry, "source", bodies);
+    WebKitUserContentInjectedFrames frames;
     WebKitUserScript *script;
-    KWView *v = data;
-    char *src = NULL;
-    gsize len = 0;
-    gboolean ok;
-    char *what;
+    gboolean all_frames;
+    char *text;
 
-    (void)proxy;
-    ok = read_fd_exactly(fd, size, &src, &len);
-    close(fd);
-    if (!ok || len < size) {
-        what = g_strdup_printf("user script %s: read %zu of %u bytes", name, len, size);
-        view_config_fail(v, what);
-        g_free(what);
-        g_free(src);
+    if (!source) {
+        view_config_fail(v, "a document start script has no source");
         return;
     }
-
-    what = g_strndup(src, len);
-    script = webkit_user_script_new(what, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
-                                    WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+    kw_value_boolean(entry, "allFrames", &all_frames);
+    frames = all_frames ? WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES :
+                          WEBKIT_USER_CONTENT_INJECT_TOP_FRAME;
+    text = kw_body_text(source);
+    script = webkit_user_script_new(text, frames, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+                                    NULL, NULL);
     webkit_user_content_manager_add_script(v->ucm, script);
     webkit_user_script_unref(script);
-    g_free(what);
-    g_free(src);
+    g_free(text);
 }
 
-static void view_add_content_filter(void *data, struct kodi_web_view_v1 *proxy,
-    const char *name, int32_t fd, uint32_t size)
+static void view_content_filter_add(KWView *v, JSCValue *entry, GPtrArray *bodies)
 {
-    KWView *v = data;
-    char *src = NULL;
+    GBytes *list = kw_value_body(entry, "list", bodies);
     guint generation;
-    gsize len = 0;
-    gboolean ok;
+    char *name;
     char *what;
 
-    (void)proxy;
-    ok = read_fd_exactly(fd, size, &src, &len);
-    close(fd);
-    if (!id_valid(name) || !ok || len < size) {
-        what = g_strdup_printf("content filter %s: invalid name or read %zu of %u bytes",
-                               name, len, size);
+    kw_value_string(entry, "name", &name);
+    if (!id_valid(name) || !list) {
+        what = g_strdup_printf("content filter %s: invalid name or no list", name ? name : "");
         view_config_fail(v, what);
         g_free(what);
-        g_free(src);
+        g_free(name);
         return;
     }
 
     generation = GPOINTER_TO_UINT(g_hash_table_lookup(v->filter_gen, name)) + 1;
     g_hash_table_replace(v->filter_gen, g_strdup(name), GUINT_TO_POINTER(generation));
     v->pending++;
-    filter_job_queue(v, name, generation, g_bytes_new_take(src, len));
+    filter_job_queue(v, name, generation, g_bytes_ref(list));
+    g_free(name);
 }
 
-static void view_add_content_filter_list(void *data, struct kodi_web_view_v1 *proxy,
-    const char *name)
+static void view_content_filter_list_add(KWView *v, JSCValue *entry, GPtrArray *bodies)
 {
-    KWView *v = data;
     const char *id;
+    char *name;
     char *key;
 
-    (void)proxy;
+    (void)bodies;
+    name = jsc_value_is_string(entry) ? jsc_value_to_string(entry) : NULL;
     if (!id_valid(name)) {
         g_warning("view %s: ignoring content filter list with invalid name", v->profile);
+        g_free(name);
         return;
     }
     g_hash_table_add(v->filter_lists, g_strdup(name));
@@ -1830,66 +1786,74 @@ static void view_add_content_filter_list(void *data, struct kodi_web_view_v1 *pr
         if (g_hash_table_add(v->lists_waiting, g_strdup(name)))
             v->pending++;
         filter_jobs_next(filter_job_start);
+        g_free(name);
         return;
     }
     key = g_strconcat("list:", name, NULL);
     view_filter_load(v, key, id, 0, TRUE);
     g_free(key);
+    g_free(name);
 }
 
-static void view_load_url(void *data, struct kodi_web_view_v1 *proxy, const char *url)
+/* the checks soup_message_headers_append() answers with a critical warning */
+static gboolean header_valid(const char *name, const char *value)
 {
-    KWView *v = data;
+    return name && value && *name && !strpbrk(name, " \t\r\n:") && !strpbrk(value, "\r\n");
+}
 
-    (void)proxy;
+static void view_load_header_add(KWView *v, JSCValue *entry, GPtrArray *bodies)
+{
+    char *value;
+    char *name;
+
+    (void)bodies;
+    kw_value_string(entry, "name", &name);
+    kw_value_string(entry, "value", &value);
+    if (!header_valid(name, value)) {
+        g_warning("view %s: ignoring invalid load header", v->profile);
+        g_free(name);
+        g_free(value);
+        return;
+    }
+    g_ptr_array_add(v->load_headers, name);
+    g_ptr_array_add(v->load_headers, value);
+}
+
+static void view_setup_apply(KWView *v, JSCValue *setup, GPtrArray *bodies)
+{
+    char *user_agent;
+
+    kw_value_string(setup, "userAgent", &user_agent);
+    view_user_agent_set(v, user_agent);
+    g_free(user_agent);
+    view_viewport_set(v, setup);
+    view_software_decoding_set(v, setup);
+    setup_each(v, setup, "loadHeaders", view_load_header_add, bodies);
+    setup_each(v, setup, "documentStartScripts", view_script_add, bodies);
+    setup_each(v, setup, "contentFilters", view_content_filter_add, bodies);
+    setup_each(v, setup, "contentFilterLists", view_content_filter_list_add, bodies);
+}
+
+static void view_url_load(KWView *v, const char *url)
+{
     v->exit_sent = FALSE;
     if (v->config_failed) {
-        kodi_web_view_v1_error(v->proxy, KODI_WEB_VIEW_V1_ERROR_CODE_CONFIG_FAILED,
-                               "the view's configuration could not be applied");
-        kw_flush();
+        view_error(v, "configFailed", "the view's configuration could not be applied");
         return;
     }
     if (v->pending) {
         g_free(v->pending_url);
-        v->pending_url = g_strdup(url ? url : "about:blank");
+        v->pending_url = g_strdup(url);
         return;
     }
-    webkit_web_view_load_uri(v->web_view, url ? url : "about:blank");
+    view_request_load(v, url);
 }
 
-static void view_navigate(void *data, struct kodi_web_view_v1 *proxy, uint32_t action)
+static void view_active_set(KWView *v, gboolean active)
 {
-    (void)proxy;
-    KWView *v = data;
-    switch (action) {
-    case KODI_WEB_VIEW_V1_NAVIGATION_BACK:
-        if (webkit_web_view_can_go_back(v->web_view))
-            webkit_web_view_go_back(v->web_view);
-        break;
-    case KODI_WEB_VIEW_V1_NAVIGATION_FORWARD:
-        if (webkit_web_view_can_go_forward(v->web_view))
-            webkit_web_view_go_forward(v->web_view);
-        break;
-    case KODI_WEB_VIEW_V1_NAVIGATION_RELOAD:
-        webkit_web_view_reload(v->web_view);
-        break;
-    case KODI_WEB_VIEW_V1_NAVIGATION_STOP:
-        webkit_web_view_stop_loading(v->web_view);
-        break;
-    default:
-        g_warning("view %s: unknown navigate action %u", v->profile, action);
-        break;
-    }
-}
+    gboolean shown = active && !v->active;
 
-static void view_set_active(void *data, struct kodi_web_view_v1 *proxy, uint32_t active)
-{
-    KWView *v = data;
-    gboolean shown;
-
-    (void)proxy;
-    shown = active && !v->active;
-    v->active = active ? TRUE : FALSE;
+    v->active = active;
     if (shown)
         view_retry(v);
     /*
@@ -1901,28 +1865,6 @@ static void view_set_active(void *data, struct kodi_web_view_v1 *proxy, uint32_t
      */
 }
 
-static void view_close(void *data, struct kodi_web_view_v1 *proxy)
-{
-    (void)proxy;
-    KWView *v = data;
-    webkit_web_view_load_uri(v->web_view, "about:blank");  /* unload, stop media */
-    view_destroy(v, TRUE);
-}
-
-static const struct kodi_web_view_v1_listener view_listener = {
-    view_set_user_agent,
-    view_add_user_script,
-    view_add_content_filter,
-    view_add_content_filter_list,
-    view_load_url,
-    view_navigate,
-    view_set_active,
-    view_close,
-    view_set_viewport,
-    view_set_software_video_decoding,
-    view_set_console_reporting
-};
-
 /* ------------------------------------------------------------------ */
 /* View lifecycle                                                      */
 /* ------------------------------------------------------------------ */
@@ -1930,8 +1872,9 @@ static const struct kodi_web_view_v1_listener view_listener = {
 static void view_free(gpointer data)
 {
     KWView *v = data;
-    if (v->proxy)
-        kodi_web_view_v1_destroy(v->proxy);
+
+    if (v->binding)
+        kodi_bridge_view_v1_destroy(v->binding);
     if (v->web_view) {
         g_signal_handlers_disconnect_by_data(webkit_web_view_get_wpe_view(v->web_view), v);
         g_signal_handlers_disconnect_by_data(v->web_view, v);
@@ -1949,6 +1892,7 @@ static void view_free(gpointer data)
     g_hash_table_destroy(v->filter_lists);
     g_hash_table_destroy(v->lists_waiting);
     g_hash_table_destroy(v->media_frames);
+    g_ptr_array_unref(v->load_headers);
     g_free(v->last_favicon_hash);
     g_free(v->current_url);
     g_free(v->pending_url);
@@ -2081,30 +2025,30 @@ static void profile_storage_remove(const char *profile)
     }
 }
 
-static gboolean view_storage_create(KWView *v, const char *uplink, char **why)
+static WebKitNetworkSession *profile_session_create(const char *profile, const char *uplink,
+    char **why)
 {
+    WebKitNetworkSession *session = NULL;
     WebKitCookieManager *cm;
     char *cache_dir;
     char *data_dir;
     char *cookies;
 
-    if (v->ephemeral) {
-        v->session = session_create(NULL, NULL, uplink, why);
-        return v->session != NULL;
-    }
+    if (!strcmp(profile, KW_PROFILE_EPHEMERAL))
+        return session_create(NULL, NULL, uplink, why);
 
-    data_dir = profile_data_dir(v->profile);
-    cache_dir = profile_cache_dir(v->profile);
+    data_dir = profile_data_dir(profile);
+    cache_dir = profile_cache_dir(profile);
     cookies = g_build_filename(data_dir, "cookies.db", NULL);
 
     if (g_mkdir_with_parents(data_dir, 0700) || g_mkdir_with_parents(cache_dir, 0700))
         *why = g_strdup_printf("cannot create profile storage under %s: %s", data_dir,
                                g_strerror(errno));
     else
-        v->session = session_create(data_dir, cache_dir, uplink, why);
+        session = session_create(data_dir, cache_dir, uplink, why);
 
-    if (v->session) {
-        cm = webkit_network_session_get_cookie_manager(v->session);
+    if (session) {
+        cm = webkit_network_session_get_cookie_manager(session);
         webkit_cookie_manager_set_persistent_storage(cm, cookies,
                                                      WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);
     }
@@ -2112,7 +2056,59 @@ static gboolean view_storage_create(KWView *v, const char *uplink, char **why)
     g_free(data_dir);
     g_free(cache_dir);
     g_free(cookies);
-    return v->session != NULL;
+    return session;
+}
+
+static void profile_session_free(gpointer data)
+{
+    KWSession *s = data;
+
+    g_object_unref(s->session);
+    g_free(s->uplink);
+    g_free(s);
+}
+
+/* the views of a profile share its session, which keeps the uplink the first of them named */
+static WebKitNetworkSession *profile_session_acquire(const char *profile, const char *uplink,
+    char **why)
+{
+    KWSession *s = g_hash_table_lookup(g_sessions, profile);
+    WebKitWebsiteDataManager *wdm;
+    WebKitNetworkSession *session;
+
+    if (s && strcmp(s->uplink, uplink)) {
+        *why = g_strdup_printf("profile '%s' is in use with uplink '%s'", profile, s->uplink);
+        return NULL;
+    }
+    if (s) {
+        s->views++;
+        return g_object_ref(s->session);
+    }
+
+    session = profile_session_create(profile, uplink, why);
+    if (!session)
+        return NULL;
+    /* website icons are off by default; the favicon database populates with them */
+    wdm = webkit_network_session_get_website_data_manager(session);
+    webkit_website_data_manager_set_favicons_enabled(wdm, TRUE);
+
+    s = g_new0(KWSession, 1);
+    s->session = session;
+    s->uplink = g_strdup(uplink);
+    s->views = 1;
+    g_hash_table_insert(g_sessions, g_strdup(profile), s);
+    return g_object_ref(session);
+}
+
+/* TRUE once the profile's last view is gone */
+static gboolean profile_session_release(const char *profile)
+{
+    KWSession *s = g_hash_table_lookup(g_sessions, profile);
+
+    if (!s || --s->views)
+        return FALSE;
+    g_hash_table_remove(g_sessions, profile);
+    return TRUE;
 }
 
 static WebKitUserScript *script_load(const KWScript *s)
@@ -2167,52 +2163,31 @@ static void view_scripts_add(KWView *v)
     }
 }
 
-/*
- * Build the view: network session (ephemeral for "default", persistent
- * otherwise, bound to the uplink when one is given), settings, surface, and
- * the protocol proxy via create_view. Returns NULL with *why set on failure.
- * Does NOT load any URL.
- */
-static KWView *view_create(const char *profile, const char *uplink, char **why)
+static KWView *view_new(guint view, const char *profile)
 {
-    *why = NULL;
-
-    if (!id_valid(profile)) {
-        *why = g_strdup("invalid profile identifier");
-        return NULL;
-    }
-    if (g_hash_table_lookup(g_views, profile)) {
-        *why = g_strdup_printf("a view for profile '%s' already exists", profile);
-        return NULL;
-    }
-
     KWView *v = g_new0(KWView, 1);
+
+    v->view = view;
     v->profile = g_strdup(profile);
-    v->serial = ++g_view_serial;
-    v->ephemeral = (g_strcmp0(v->profile, "default") == 0);
     v->active = TRUE;
     v->filters = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     v->filter_gen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     v->filter_lists = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     v->lists_waiting = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     v->media_frames = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    v->load_headers = g_ptr_array_new_with_free_func(g_free);
     v->cancellable = g_cancellable_new();
+    return v;
+}
 
-    if (!view_storage_create(v, uplink, why)) {
-        view_free(v);
-        return NULL;
-    }
-
-    /* Enable website icons on this view's session (off by default) so the
-     * favicon database populates. */
-    WebKitWebsiteDataManager *wdm = webkit_network_session_get_website_data_manager(v->session);
-    webkit_website_data_manager_set_favicons_enabled(wdm, TRUE);
+static void view_web_view_create(KWView *v)
+{
+    WebKitWebsitePolicies *policies;
 
     v->ucm = webkit_user_content_manager_new();
     view_scripts_add(v);
 
-    /* No user agent is set: the view uses the engine default until a valid
-     * set_user_agent event arrives (per the protocol). */
+    /* No user agent is set: the view uses the engine default unless its setup names one. */
     v->settings = webkit_settings_new_with_settings(
         "enable-spatial-navigation", TRUE,
         "enable-mediasource", TRUE,
@@ -2221,9 +2196,7 @@ static KWView *view_create(const char *profile, const char *uplink, char **why)
         "media-content-types-requiring-hardware-support", KW_HARDWARE_VIDEO_TYPES,
         NULL);
 
-    WebKitWebsitePolicies *policies = webkit_website_policies_new_with_policies(
-        "autoplay", WEBKIT_AUTOPLAY_ALLOW, NULL);
-
+    policies = webkit_website_policies_new_with_policies("autoplay", WEBKIT_AUTOPLAY_ALLOW, NULL);
     v->web_view = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
         "network-session", v->session,
         "settings", v->settings,
@@ -2234,28 +2207,21 @@ static KWView *view_create(const char *profile, const char *uplink, char **why)
     g_object_unref(policies);
     if (g_video_plane)
         webkit_web_view_set_background_color(v->web_view, &g_transparent);
+}
 
-    /* Obtain the wl_surface backing the view to hand to create_view. */
+static struct wl_surface *view_surface(KWView *v)
+{
     WPEView *wpe_view = webkit_web_view_get_wpe_view(v->web_view);
-    struct wl_surface *surface = NULL;
-    if (wpe_view && WPE_IS_VIEW_WAYLAND(wpe_view))
-        surface = wpe_view_wayland_get_wl_surface(WPE_VIEW_WAYLAND(wpe_view));
-    if (!surface) {
-        *why = g_strdup("could not obtain the view's wl_surface from WPE");
-        view_free(v);
-        return NULL;
-    }
 
-    /* The verbatim profile id is sent on the wire. */
-    v->proxy = kodi_web_manager_v1_create_view(g_manager, v->profile, surface);
-    if (!v->proxy) {
-        *why = g_strdup("create_view request failed");
-        view_free(v);
+    if (!wpe_view || !WPE_IS_VIEW_WAYLAND(wpe_view))
         return NULL;
-    }
-    kodi_web_view_v1_add_listener(v->proxy, &view_listener, v);
+    return wpe_view_wayland_get_wl_surface(WPE_VIEW_WAYLAND(wpe_view));
+}
 
-    /* View state reports. */
+static void view_signals_connect(KWView *v)
+{
+    WPEView *wpe_view = webkit_web_view_get_wpe_view(v->web_view);
+
     g_signal_connect(v->web_view, "notify::uri", G_CALLBACK(on_notify_uri), v);
     g_signal_connect(v->web_view, "notify::title", G_CALLBACK(on_notify_title), v);
     g_signal_connect(v->web_view, "notify::page-icons", G_CALLBACK(on_notify_page_icons), v);
@@ -2274,72 +2240,120 @@ static KWView *view_create(const char *profile, const char *uplink, char **why)
     g_signal_connect(v->web_view, "close", G_CALLBACK(on_close), v);
     g_signal_connect(wpe_view, "resized", G_CALLBACK(on_view_resized), v);
     g_signal_connect(wpe_view, "event", G_CALLBACK(on_view_event), v);
+}
 
-    g_hash_table_insert(g_views, g_strdup(v->profile), v);
-    kw_flush();
+/* Returns NULL with *why set on failure. Does NOT load any URL. */
+static KWView *view_create(guint view, const char *profile, const char *uplink, char **why)
+{
+    struct wl_surface *surface;
+    KWView *v;
+
+    *why = NULL;
+    if (!id_valid(profile)) {
+        *why = g_strdup("invalid profile identifier");
+        return NULL;
+    }
+    if (view_lookup(view)) {
+        *why = g_strdup_printf("view %u already exists", view);
+        return NULL;
+    }
+
+    v = view_new(view, profile);
+    v->session = profile_session_acquire(profile, uplink, why);
+    if (!v->session) {
+        view_free(v);
+        return NULL;
+    }
+    view_web_view_create(v);
+    surface = view_surface(v);
+    if (surface)
+        v->binding = kw_channel_create_view(view, surface);
+    if (!v->binding) {
+        *why = g_strdup("could not obtain the view's wl_surface from WPE");
+        profile_session_release(profile);
+        view_free(v);
+        return NULL;
+    }
+    view_signals_connect(v);
+    g_hash_table_insert(g_views, GUINT_TO_POINTER(view), v);
     return v;
 }
 
-/* ------------------------------------------------------------------ */
-/* Manager events (compositor -> client)                               */
-/* ------------------------------------------------------------------ */
-
-static void view_want(const char *profile, const char *uplink)
+static void view_unavailable(guint view, const char *reason)
 {
-    char *why = NULL;
+    JSCValue *body = kw_channel_view_object(view);
 
-    if (!view_create(profile, uplink, &why)) {
-        kodi_web_manager_v1_view_unavailable(g_manager, profile,
-            why ? why : "view could not be created");
-        kw_flush();
-    }
-    g_free(why);
-    /* No URL is loaded: configuration events then load_url will arrive. */
+    g_warning("view %u unavailable: %s", view, reason);
+    kw_channel_set_string(body, "reason", reason);
+    kw_channel_event("view.unavailable", body, NULL);
+    g_object_unref(body);
 }
 
-static void manager_want_view(void *data, struct kodi_web_manager_v1 *manager,
-    const char *profile, const char *uplink)
+/* No URL is loaded: navigation.load follows view.created. */
+static void view_open(guint view, const char *profile, JSCValue *setup, GPtrArray *bodies)
 {
-    KWClear *c = g_hash_table_lookup(g_clearing, profile);
+    char *uplink;
+    char *why;
+    KWView *v;
 
-    (void)data;
-    (void)manager;
-    if (!c) {
-        view_want(profile, uplink);
+    kw_value_string(setup, "uplink", &uplink);
+    v = view_create(view, profile, uplink ? uplink : "", &why);
+    g_free(uplink);
+    if (!v) {
+        view_unavailable(view, why);
+        g_free(why);
         return;
     }
-    c->wanted = TRUE;
-    g_free(c->uplink);
-    c->uplink = g_strdup(uplink);
+    view_event(v, "view.created");
+    view_setup_apply(v, setup, bodies);
+}
+
+static void open_free(gpointer data)
+{
+    KWOpen *o = data;
+
+    g_clear_object(&o->setup);
+    g_ptr_array_unref(o->bodies);
+    g_free(o);
 }
 
 static void clear_free(gpointer data)
 {
     KWClear *c = data;
 
+    g_queue_clear_full(&c->opens, open_free);
     g_clear_object(&c->session);
     g_free(c->profile);
-    g_free(c->uplink);
     g_free(c);
+}
+
+static void profile_cleared_send(const char *profile)
+{
+    JSCValue *body = kw_channel_object();
+
+    kw_channel_set_string(body, "profile", profile);
+    kw_channel_event("profile.cleared", body, NULL);
+    g_object_unref(body);
 }
 
 static void profile_clear_finish(KWClear *c)
 {
     char *profile = g_steal_pointer(&c->profile);
-    char *uplink = g_steal_pointer(&c->uplink);
-    gboolean wanted = c->wanted;
+    GQueue opens = c->opens;
+    KWOpen *o;
 
+    g_queue_init(&c->opens);
     g_clear_object(&c->session);
     profile_storage_remove(profile);
     g_message("profile %s: storage cleared", profile);
-    kodi_web_manager_v1_profile_cleared(g_manager, profile);
-    kw_flush();
+    profile_cleared_send(profile);
 
     g_hash_table_remove(g_clearing, profile);
-    if (wanted)
-        view_want(profile, uplink);
+    while ((o = g_queue_pop_head(&opens))) {
+        view_open(o->view, profile, o->setup, o->bodies);
+        open_free(o);
+    }
     g_free(profile);
-    g_free(uplink);
 }
 
 static void on_profile_data_cleared(GObject *source, GAsyncResult *res, gpointer data)
@@ -2368,70 +2382,224 @@ static void profile_clear_start(KWClear *c, WebKitNetworkSession *session)
                                       c);
 }
 
+/* Kodi learns of the end from view.closed, after the binding of the surface ends. */
 static void view_destroy(KWView *v, gboolean send_protocol_destroy)
 {
-    WebKitNetworkSession *session;
+    WebKitNetworkSession *session = NULL;
+    gboolean last;
     KWClear *c;
-
-    if (!v)
-        return;
 
     if (v->cancellable)
         g_cancellable_cancel(v->cancellable);
 
-    if (send_protocol_destroy && v->proxy) {
-        kodi_web_view_v1_destroy(v->proxy);  /* destructor: frees the proxy */
-        v->proxy = NULL;
-        kw_flush();
+    if (send_protocol_destroy && v->binding) {
+        kodi_bridge_view_v1_destroy(v->binding);
+        v->binding = NULL;
+        view_event(v, "view.closed");
     }
 
     c = g_hash_table_lookup(g_clearing, v->profile);
-    session = c ? g_object_ref(v->session) : NULL;
-    g_hash_table_remove(g_views, v->profile);  /* value-destroy frees the rest */
-    if (c) {
+    last = profile_session_release(v->profile);
+    if (c && last)
+        session = g_object_ref(v->session);
+    g_hash_table_remove(g_views, GUINT_TO_POINTER(v->view));  /* value-destroy frees the rest */
+    if (session) {
         profile_clear_start(c, session);
         g_object_unref(session);
     }
 }
 
-static void manager_clear_profile(void *data, struct kodi_web_manager_v1 *manager,
-    const char *profile)
-{
-    KWClear *c;
+/* ------------------------------------------------------------------ */
+/* Channel operations (Kodi -> client)                                 */
+/* ------------------------------------------------------------------ */
 
-    (void)data;
-    (void)manager;
-    if (!id_valid(profile)) {
-        g_warning("clear profile: invalid profile identifier");
+static KWView *view_of(JSCValue *body)
+{
+    guint64 view;
+    KWView *v;
+
+    if (!kw_value_uint(body, "view", G_MAXUINT, &view))
+        return NULL;
+    v = view_lookup((guint)view);
+    if (!v)
+        g_message("ignoring a message for view %u, which does not exist", (guint)view);
+    return v;
+}
+
+static char *setup_profile(JSCValue *setup)
+{
+    char *profile;
+
+    kw_value_string(setup, "storageProfile", &profile);
+    if (profile && *profile)
+        return profile;
+    g_free(profile);
+    return g_strdup(KW_PROFILE_EPHEMERAL);
+}
+
+static GPtrArray *bodies_copy(GPtrArray *bodies)
+{
+    GPtrArray *copy = g_ptr_array_new_with_free_func((GDestroyNotify)g_bytes_unref);
+    guint i;
+
+    for (i = 0; bodies && i < bodies->len; i++)
+        g_ptr_array_add(copy, g_bytes_ref(bodies->pdata[i]));
+    return copy;
+}
+
+static void op_view_open(guint64 id, JSCValue *body, GPtrArray *bodies)
+{
+    JSCValue *setup;
+    char *profile;
+    guint64 view;
+    KWClear *c;
+    KWOpen *o;
+
+    (void)id;
+    if (!kw_value_uint(body, "view", G_MAXUINT, &view) || !view) {
+        g_warning("view.open names no view");
         return;
     }
-    if (g_hash_table_contains(g_clearing, profile))
+    setup = kw_value_member(body, "setup");
+    profile = setup_profile(setup);
+    c = g_hash_table_lookup(g_clearing, profile);
+    if (c) {
+        o = g_new0(KWOpen, 1);
+        o->view = (guint)view;
+        o->setup = g_steal_pointer(&setup);
+        o->bodies = bodies_copy(bodies);
+        g_queue_push_tail(&c->opens, o);
+    } else {
+        view_open((guint)view, profile, setup, bodies);
+    }
+    g_clear_object(&setup);
+    g_free(profile);
+}
+
+static void op_view_close(guint64 id, JSCValue *body, GPtrArray *bodies)
+{
+    KWView *v = view_of(body);
+
+    (void)id;
+    (void)bodies;
+    if (!v)
         return;
+    webkit_web_view_load_uri(v->web_view, "about:blank");  /* unload, stop media */
+    view_destroy(v, TRUE);
+}
+
+static void op_view_show(guint64 id, JSCValue *body, GPtrArray *bodies)
+{
+    KWView *v = view_of(body);
+
+    (void)id;
+    (void)bodies;
+    if (v)
+        view_active_set(v, TRUE);
+}
+
+static void op_view_hide(guint64 id, JSCValue *body, GPtrArray *bodies)
+{
+    KWView *v = view_of(body);
+
+    (void)id;
+    (void)bodies;
+    if (v)
+        view_active_set(v, FALSE);
+}
+
+static void op_navigation_load(guint64 id, JSCValue *body, GPtrArray *bodies)
+{
+    KWView *v = view_of(body);
+    char *url;
+
+    (void)id;
+    (void)bodies;
+    if (!v)
+        return;
+    kw_value_string(body, "url", &url);
+    view_url_load(v, url && *url ? url : "about:blank");
+    g_free(url);
+}
+
+static void op_navigation_back(guint64 id, JSCValue *body, GPtrArray *bodies)
+{
+    KWView *v = view_of(body);
+
+    (void)id;
+    (void)bodies;
+    if (v && webkit_web_view_can_go_back(v->web_view))
+        webkit_web_view_go_back(v->web_view);
+}
+
+static void op_navigation_forward(guint64 id, JSCValue *body, GPtrArray *bodies)
+{
+    KWView *v = view_of(body);
+
+    (void)id;
+    (void)bodies;
+    if (v && webkit_web_view_can_go_forward(v->web_view))
+        webkit_web_view_go_forward(v->web_view);
+}
+
+static void op_navigation_reload(guint64 id, JSCValue *body, GPtrArray *bodies)
+{
+    KWView *v = view_of(body);
+
+    (void)id;
+    (void)bodies;
+    if (v)
+        webkit_web_view_reload(v->web_view);
+}
+
+static void op_navigation_stop(guint64 id, JSCValue *body, GPtrArray *bodies)
+{
+    KWView *v = view_of(body);
+
+    (void)id;
+    (void)bodies;
+    if (v)
+        webkit_web_view_stop_loading(v->web_view);
+}
+
+static void op_profile_clear(guint64 id, JSCValue *body, GPtrArray *bodies)
+{
+    char *profile;
+    KWClear *c;
+
+    (void)id;
+    (void)bodies;
+    kw_value_string(body, "profile", &profile);
+    if (!id_valid(profile)) {
+        g_warning("clear profile: invalid profile identifier");
+        g_free(profile);
+        return;
+    }
+    if (g_hash_table_contains(g_clearing, profile)) {
+        g_free(profile);
+        return;
+    }
 
     c = g_new0(KWClear, 1);
     c->profile = g_strdup(profile);
-    g_hash_table_insert(g_clearing, g_strdup(profile), c);
-    if (!g_hash_table_lookup(g_views, profile))
+    g_queue_init(&c->opens);
+    g_hash_table_insert(g_clearing, profile, c);
+    if (!g_hash_table_contains(g_sessions, c->profile))
         profile_clear_start(c, NULL);
 }
 
-static void manager_content_filter_list(void *data, struct kodi_web_manager_v1 *manager,
-    const char *name, int32_t fd, uint32_t size)
+static void op_filter_list(guint64 id, JSCValue *body, GPtrArray *bodies)
 {
-    char *src = NULL;
+    GBytes *list = kw_value_body(body, "list", bodies);
     guint generation;
-    gsize len = 0;
     char *cached;
-    gboolean ok;
+    char *name;
 
-    (void)data;
-    (void)manager;
-    ok = read_fd_exactly(fd, size, &src, &len);
-    close(fd);
-    if (!id_valid(name) || !ok || len < size) {
-        g_warning("content filter list %s: invalid name or read %zu of %u bytes", name, len,
-                  size);
-        g_free(src);
+    (void)id;
+    kw_value_string(body, "name", &name);
+    if (!id_valid(name) || !list) {
+        g_warning("content filter list %s: invalid name or no list", name ? name : "");
+        g_free(name);
         return;
     }
 
@@ -2443,19 +2611,22 @@ static void manager_content_filter_list(void *data, struct kodi_web_manager_v1 *
 
     generation = GPOINTER_TO_UINT(g_hash_table_lookup(g_list_gen, name)) + 1;
     g_hash_table_replace(g_list_gen, g_strdup(name), GUINT_TO_POINTER(generation));
-    filter_job_queue(NULL, name, generation, g_bytes_new_take(src, len));
+    filter_job_queue(NULL, name, generation, g_bytes_ref(list));
+    g_free(name);
 }
 
-static void manager_remove_content_filter_list(void *data, struct kodi_web_manager_v1 *manager,
-    const char *name)
+static void op_filter_remove(guint64 id, JSCValue *body, GPtrArray *bodies)
 {
     GHashTableIter it;
     guint generation;
     gpointer value;
+    char *name;
     char *key;
 
-    (void)data;
-    (void)manager;
+    (void)id;
+    (void)bodies;
+    if (!kw_value_string(body, "name", &name))
+        return;
     generation = GPOINTER_TO_UINT(g_hash_table_lookup(g_list_gen, name)) + 1;
     g_hash_table_replace(g_list_gen, g_strdup(name), GUINT_TO_POINTER(generation));
     g_hash_table_remove(g_lists, name);
@@ -2471,54 +2642,30 @@ static void manager_remove_content_filter_list(void *data, struct kodi_web_manag
     while (g_hash_table_iter_next(&it, NULL, &value))
         view_filter_replace(value, key, NULL);
     g_free(key);
+    g_free(name);
 }
 
-static void manager_layout_direction(void *data, struct kodi_web_manager_v1 *manager,
-    uint32_t direction)
+static void op_engine_layout_direction(guint64 id, JSCValue *body, GPtrArray *bodies)
 {
-    (void)data;
-    (void)manager;
-    g_right_to_left = direction == KODI_WEB_MANAGER_V1_LAYOUT_DIRECTION_RIGHT_TO_LEFT;
+    (void)id;
+    (void)bodies;
+    kw_value_boolean(body, "rightToLeft", &g_right_to_left);
 }
 
-static const struct kodi_web_manager_v1_listener manager_listener = {
-    manager_want_view,
-    manager_content_filter_list,
-    manager_remove_content_filter_list,
-    manager_layout_direction,
-    manager_clear_profile
-};
-
-/* ------------------------------------------------------------------ */
-/* Registry (our own, on WPE's wl_display)                             */
-/* ------------------------------------------------------------------ */
-
-static void registry_global(void *data, struct wl_registry *registry,
-    uint32_t name, const char *interface, uint32_t version)
-{
-    (void)data;
-    (void)version;
-    if (g_strcmp0(interface, kodi_web_manager_v1_interface.name) == 0 && !g_manager) {
-        g_manager = wl_registry_bind(registry, name, &kodi_web_manager_v1_interface, 1);
-        g_manager_name = name;
-        kodi_web_manager_v1_add_listener(g_manager, &manager_listener, NULL);
-    }
-}
-
-static void registry_global_remove(void *data, struct wl_registry *registry, uint32_t name)
-{
-    (void)data;
-    (void)registry;
-    if (g_manager && name == g_manager_name) {
-        g_warning("kodi_web_manager_v1 global removed by compositor");
-        if (g_app)
-            g_application_quit(g_app);
-    }
-}
-
-static const struct wl_registry_listener registry_listener = {
-    registry_global,
-    registry_global_remove
+static const KWOperation kw_operations[] = {
+    { KW_CHANNEL_EVENT, "view.open", op_view_open },
+    { KW_CHANNEL_EVENT, "view.close", op_view_close },
+    { KW_CHANNEL_EVENT, "view.show", op_view_show },
+    { KW_CHANNEL_EVENT, "view.hide", op_view_hide },
+    { KW_CHANNEL_EVENT, "navigation.load", op_navigation_load },
+    { KW_CHANNEL_EVENT, "navigation.back", op_navigation_back },
+    { KW_CHANNEL_EVENT, "navigation.forward", op_navigation_forward },
+    { KW_CHANNEL_EVENT, "navigation.reload", op_navigation_reload },
+    { KW_CHANNEL_EVENT, "navigation.stop", op_navigation_stop },
+    { KW_CHANNEL_EVENT, "profile.clear", op_profile_clear },
+    { KW_CHANNEL_EVENT, "filter.list", op_filter_list },
+    { KW_CHANNEL_EVENT, "filter.remove", op_filter_remove },
+    { KW_CHANNEL_EVENT, "engine.layoutDirection", op_engine_layout_direction },
 };
 
 /* ------------------------------------------------------------------ */
@@ -2572,7 +2719,7 @@ static void activate(GApplication *application, gpointer user_data)
     wpe_display_set_primary(g_display);
     g_signal_connect(g_display, "disconnected", G_CALLBACK(on_display_disconnected), NULL);
 
-    /* 2. Bind kodi_web_manager_v1 using our OWN registry + roundtrip on
+    /* 2. Bind kodi_bridge_manager_v1 using our OWN registry + roundtrip on
      * WPE's wl_display, without touching WPE's own global handling. */
     g_wl_display = wpe_display_wayland_get_wl_display(wayland);
     if (!g_wl_display) {
@@ -2580,25 +2727,20 @@ static void activate(GApplication *application, gpointer user_data)
         g_application_quit(application);
         return;
     }
-    g_views = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, view_free);
+    g_views = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, view_free);
+    g_sessions = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, profile_session_free);
     g_clearing = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, clear_free);
     g_signal_connect(g_network_monitor_get_default(), "network-changed",
                      G_CALLBACK(on_network_changed), NULL);
     kw_choose_disk_cache();
     filter_store_open();
 
-    g_registry = wl_display_get_registry(g_wl_display);
-    wl_registry_add_listener(g_registry, &registry_listener, NULL);
-    wl_display_roundtrip(g_wl_display);   /* receive and bind the manager */
-
-    if (!g_manager) {
-        g_printerr("kodi-webview: compositor does not offer kodi_web_manager_v1\n");
+    if (!kw_channel_bind(g_wl_display, kw_operations, G_N_ELEMENTS(kw_operations))) {
+        g_printerr("kodi-webview: compositor does not offer kodi_bridge_manager_v1\n");
         g_application_quit(application);
         return;
     }
-
-    kodi_web_manager_v1_ready(g_manager);
-    kw_flush();
+    kw_channel_ready();
 }
 
 static gboolean quit_on_signal(gpointer app)

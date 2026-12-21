@@ -1,4 +1,4 @@
 kodi-webview
-kodi-web-v1-client-protocol.h
-kodi-web-v1-protocol.c
+kodi-bridge-v1-client-protocol.h
+kodi-bridge-v1-protocol.c
 *.o
