@@ -126,6 +126,8 @@ typedef struct {
 
     struct kodi_bridge_view_v1 *binding;
     GPtrArray *load_headers;        /* name, value, ... for navigation.load   */
+    char *page_request_prompt;      /* window.prompt() message to Kodi        */
+    GHashTable *page_requests;      /* request id -> WebKitScriptDialog*      */
 
     GCancellable *cancellable;      /* cancels pending async on close         */
     GHashTable *filters;
@@ -691,6 +693,43 @@ static void on_keyboard_message(WebKitUserContentManager *ucm, JSCValue *value,
     kw_channel_event("input.textField", body, NULL);
     g_object_unref(body);
     g_free(text);
+}
+
+static gboolean on_script_dialog(WebKitWebView *view, WebKitScriptDialog *dialog,
+    gpointer user_data)
+{
+    GPtrArray *bodies = NULL;
+    KWView *v = user_data;
+    const char *text;
+    JSCValue *body;
+    gint64 *id;
+
+    (void)view;
+    if (!v->page_request_prompt || !v->binding ||
+        webkit_script_dialog_get_dialog_type(dialog) != WEBKIT_SCRIPT_DIALOG_PROMPT ||
+        g_strcmp0(webkit_script_dialog_get_message(dialog), v->page_request_prompt))
+        return FALSE;
+
+    text = webkit_script_dialog_prompt_get_default_text(dialog);
+    if (!text)
+        text = "";
+    body = kw_channel_view_object(v->view);
+    kw_channel_set_body(body, "body", &bodies, g_bytes_new(text, strlen(text)));
+    id = g_new(gint64, 1);
+    *id = (gint64)kw_channel_request("channel.page", body, bodies);
+    /* the page waits in window.prompt() until Kodi's answer closes the dialog */
+    g_hash_table_insert(v->page_requests, id, webkit_script_dialog_ref(dialog));
+    g_object_unref(body);
+    g_ptr_array_unref(bodies);
+    return TRUE;
+}
+
+static void page_request_close(gpointer data)
+{
+    WebKitScriptDialog *dialog = data;
+
+    webkit_script_dialog_close(dialog);
+    webkit_script_dialog_unref(dialog);
 }
 
 static void on_close(WebKitWebView *view, gpointer user_data)
@@ -1826,6 +1865,9 @@ static void view_setup_apply(KWView *v, JSCValue *setup, GPtrArray *bodies)
     kw_value_string(setup, "userAgent", &user_agent);
     view_user_agent_set(v, user_agent);
     g_free(user_agent);
+    kw_value_string(setup, "pageRequestPrompt", &v->page_request_prompt);
+    if (v->page_request_prompt && !*v->page_request_prompt)
+        g_clear_pointer(&v->page_request_prompt, g_free);
     view_viewport_set(v, setup);
     view_software_decoding_set(v, setup);
     setup_each(v, setup, "loadHeaders", view_load_header_add, bodies);
@@ -1875,6 +1917,8 @@ static void view_free(gpointer data)
 
     if (v->binding)
         kodi_bridge_view_v1_destroy(v->binding);
+    g_hash_table_destroy(v->page_requests);
+    g_free(v->page_request_prompt);
     if (v->web_view) {
         g_signal_handlers_disconnect_by_data(webkit_web_view_get_wpe_view(v->web_view), v);
         g_signal_handlers_disconnect_by_data(v->web_view, v);
@@ -2176,6 +2220,8 @@ static KWView *view_new(guint view, const char *profile)
     v->lists_waiting = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     v->media_frames = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     v->load_headers = g_ptr_array_new_with_free_func(g_free);
+    v->page_requests = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free,
+                                             page_request_close);
     v->cancellable = g_cancellable_new();
     return v;
 }
@@ -2238,6 +2284,7 @@ static void view_signals_connect(KWView *v)
     g_signal_connect(v->web_view, "notify::is-playing-audio",
                      G_CALLBACK(on_notify_playing_audio), v);
     g_signal_connect(v->web_view, "close", G_CALLBACK(on_close), v);
+    g_signal_connect(v->web_view, "script-dialog", G_CALLBACK(on_script_dialog), v);
     g_signal_connect(wpe_view, "resized", G_CALLBACK(on_view_resized), v);
     g_signal_connect(wpe_view, "event", G_CALLBACK(on_view_event), v);
 }
@@ -2577,6 +2624,31 @@ static void op_channel_script(guint64 id, JSCValue *body, GPtrArray *bodies)
     g_free(text);
 }
 
+static void op_channel_page(guint64 id, JSCValue *body, GPtrArray *bodies)
+{
+    GBytes *answer = kw_value_body(body, "answer", bodies);
+    WebKitScriptDialog *dialog;
+    KWView *v = view_of(body);
+    gint64 key = (gint64)id;
+    char *text;
+
+    if (!v)
+        return;
+    dialog = g_hash_table_lookup(v->page_requests, &key);
+    if (!dialog) {
+        g_message("view %u: ignoring the answer to page request %" G_GUINT64_FORMAT
+                  ", which is not pending", v->view, id);
+        return;
+    }
+    /* an answer Kodi could not write comes without its content */
+    if (answer) {
+        text = kw_body_text(answer);
+        webkit_script_dialog_prompt_set_text(dialog, text);
+        g_free(text);
+    }
+    g_hash_table_remove(v->page_requests, &key);
+}
+
 static void op_profile_clear(guint64 id, JSCValue *body, GPtrArray *bodies)
 {
     char *profile;
@@ -2678,6 +2750,7 @@ static const KWOperation kw_operations[] = {
     { KW_CHANNEL_EVENT, "navigation.reload", op_navigation_reload },
     { KW_CHANNEL_EVENT, "navigation.stop", op_navigation_stop },
     { KW_CHANNEL_EVENT, "channel.script", op_channel_script },
+    { KW_CHANNEL_REPLY, "channel.page", op_channel_page },
     { KW_CHANNEL_EVENT, "profile.clear", op_profile_clear },
     { KW_CHANNEL_EVENT, "filter.list", op_filter_list },
     { KW_CHANNEL_EVENT, "filter.remove", op_filter_remove },
