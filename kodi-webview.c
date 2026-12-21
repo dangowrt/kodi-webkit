@@ -116,6 +116,23 @@ typedef struct {
 } KWSession;
 
 typedef struct {
+    guint view;
+    WebKitPolicyDecision *decision;
+    char *url;
+    char *mime_type;
+} KWDocumentRequest;
+
+/* a document of Kodi's, loaded once the cookies that came with it are kept */
+typedef struct {
+    guint view;
+    GBytes *body;
+    char *url;
+    char *mime_type;
+    char *charset;
+    guint pending;
+} KWDocumentLoad;
+
+typedef struct {
     guint view;                    /* Kodi's number of the view              */
     char *profile;
 
@@ -128,6 +145,9 @@ typedef struct {
     GPtrArray *load_headers;        /* name, value, ... for navigation.load   */
     char *page_request_prompt;      /* window.prompt() message to Kodi        */
     GHashTable *page_requests;      /* request id -> WebKitScriptDialog*      */
+    gboolean ask_documents;         /* Kodi answers documents we cannot show  */
+    GHashTable *document_requests;  /* request id -> KWDocumentRequest*       */
+    char *handed_url;               /* response Kodi loads a document for     */
 
     GCancellable *cancellable;      /* cancels pending async on close         */
     GHashTable *filters;
@@ -860,6 +880,13 @@ static gboolean on_load_failed(WebKitWebView *view, WebKitLoadEvent event,
     /* a provisional load superseded by a newer navigation */
     if (g_error_matches(error, WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_CANCELLED))
         return TRUE;
+    /* the response whose document Kodi loads in its place */
+    if (g_error_matches(error, WEBKIT_POLICY_ERROR,
+                        WEBKIT_POLICY_ERROR_FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE) &&
+        v->handed_url && !g_strcmp0(failing_uri, v->handed_url)) {
+        g_clear_pointer(&v->handed_url, g_free);
+        return FALSE;
+    }
 
     message = (error && error->message) ? error->message : "load failed";
     view_error(v, "loadFailed", message);
@@ -973,6 +1000,98 @@ static gboolean id_valid(const char *id)
 static KWView *view_lookup(guint view)
 {
     return g_hash_table_lookup(g_views, GUINT_TO_POINTER(view));
+}
+
+static void document_request_free(gpointer data)
+{
+    KWDocumentRequest *r = data;
+
+    g_object_unref(r->decision);
+    g_free(r->url);
+    g_free(r->mime_type);
+    g_free(r);
+}
+
+static char *cookie_header(GList *cookies)
+{
+    GString *header = g_string_new(NULL);
+    char *cookie;
+    GList *l;
+
+    for (l = cookies; l; l = l->next) {
+        cookie = soup_cookie_to_cookie_header(l->data);
+        if (header->len)
+            g_string_append(header, "; ");
+        g_string_append(header, cookie);
+        g_free(cookie);
+    }
+    return g_string_free(header, FALSE);
+}
+
+static void document_request_send(KWView *v, KWDocumentRequest *r, const char *cookies)
+{
+    JSCValue *body = kw_channel_view_object(v->view);
+    gint64 *id = g_new(gint64, 1);
+
+    kw_channel_set_string(body, "url", r->url);
+    kw_channel_set_string(body, "mimeType", r->mime_type);
+    kw_channel_set_string(body, "cookies", cookies);
+    *id = (gint64)kw_channel_request("channel.document", body, NULL);
+    g_hash_table_insert(v->document_requests, id, r);
+    g_object_unref(body);
+}
+
+static void on_document_cookies(GObject *source, GAsyncResult *res, gpointer data)
+{
+    KWDocumentRequest *r = data;
+    GError *error = NULL;
+    GList *cookies;
+    char *header;
+    KWView *v;
+
+    cookies = webkit_cookie_manager_get_cookies_finish(WEBKIT_COOKIE_MANAGER(source), res, &error);
+    v = view_lookup(r->view);
+    if (!v) {
+        g_clear_error(&error);
+        document_request_free(r);
+        return;
+    }
+    if (error) {
+        g_message("view %u: asking for a document without cookies: %s", v->view, error->message);
+        g_clear_error(&error);
+    }
+    header = cookie_header(cookies);
+    document_request_send(v, r, header);
+    g_free(header);
+    g_list_free_full(cookies, (GDestroyNotify)soup_cookie_free);
+}
+
+/* a main-frame document the engine cannot show, such as an HbbTV application's */
+static gboolean on_decide_policy(WebKitWebView *view, WebKitPolicyDecision *decision,
+    WebKitPolicyDecisionType type, gpointer user_data)
+{
+    WebKitResponsePolicyDecision *response_decision;
+    WebKitURIResponse *response;
+    WebKitCookieManager *cm;
+    KWView *v = user_data;
+    KWDocumentRequest *r;
+
+    if (type != WEBKIT_POLICY_DECISION_TYPE_RESPONSE || !v->ask_documents || !v->binding)
+        return FALSE;
+    response_decision = WEBKIT_RESPONSE_POLICY_DECISION(decision);
+    if (!webkit_response_policy_decision_is_main_frame_main_resource(response_decision) ||
+        webkit_response_policy_decision_is_mime_type_supported(response_decision))
+        return FALSE;
+
+    response = webkit_response_policy_decision_get_response(response_decision);
+    r = g_new0(KWDocumentRequest, 1);
+    r->view = v->view;
+    r->decision = g_object_ref(decision);
+    r->url = g_strdup(webkit_uri_response_get_uri(response));
+    r->mime_type = g_strdup(webkit_uri_response_get_mime_type(response));
+    cm = webkit_network_session_get_cookie_manager(webkit_web_view_get_network_session(view));
+    webkit_cookie_manager_get_cookies(cm, r->url, v->cancellable, on_document_cookies, r);
+    return TRUE;
 }
 
 static gboolean filter_id_referenced(const char *id)
@@ -1868,6 +1987,7 @@ static void view_setup_apply(KWView *v, JSCValue *setup, GPtrArray *bodies)
     kw_value_string(setup, "pageRequestPrompt", &v->page_request_prompt);
     if (v->page_request_prompt && !*v->page_request_prompt)
         g_clear_pointer(&v->page_request_prompt, g_free);
+    kw_value_boolean(setup, "documentRequests", &v->ask_documents);
     view_viewport_set(v, setup);
     view_software_decoding_set(v, setup);
     setup_each(v, setup, "loadHeaders", view_load_header_add, bodies);
@@ -1918,6 +2038,7 @@ static void view_free(gpointer data)
     if (v->binding)
         kodi_bridge_view_v1_destroy(v->binding);
     g_hash_table_destroy(v->page_requests);
+    g_hash_table_destroy(v->document_requests);
     g_free(v->page_request_prompt);
     if (v->web_view) {
         g_signal_handlers_disconnect_by_data(webkit_web_view_get_wpe_view(v->web_view), v);
@@ -1942,6 +2063,7 @@ static void view_free(gpointer data)
     g_free(v->pending_url);
     g_free(v->failed_uri);
     g_free(v->retry_uri);
+    g_free(v->handed_url);
     g_free(v->profile);
     g_free(v);
 }
@@ -2222,6 +2344,8 @@ static KWView *view_new(guint view, const char *profile)
     v->load_headers = g_ptr_array_new_with_free_func(g_free);
     v->page_requests = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free,
                                              page_request_close);
+    v->document_requests = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free,
+                                                 document_request_free);
     v->cancellable = g_cancellable_new();
     return v;
 }
@@ -2285,6 +2409,7 @@ static void view_signals_connect(KWView *v)
                      G_CALLBACK(on_notify_playing_audio), v);
     g_signal_connect(v->web_view, "close", G_CALLBACK(on_close), v);
     g_signal_connect(v->web_view, "script-dialog", G_CALLBACK(on_script_dialog), v);
+    g_signal_connect(v->web_view, "decide-policy", G_CALLBACK(on_decide_policy), v);
     g_signal_connect(wpe_view, "resized", G_CALLBACK(on_view_resized), v);
     g_signal_connect(wpe_view, "event", G_CALLBACK(on_view_event), v);
 }
@@ -2649,6 +2774,120 @@ static void op_channel_page(guint64 id, JSCValue *body, GPtrArray *bodies)
     g_hash_table_remove(v->page_requests, &key);
 }
 
+static void document_load_free(KWDocumentLoad *load)
+{
+    g_clear_pointer(&load->body, g_bytes_unref);
+    g_free(load->url);
+    g_free(load->mime_type);
+    g_free(load->charset);
+    g_free(load);
+}
+
+static void document_load_step(KWDocumentLoad *load)
+{
+    const char *charset = load->charset && *load->charset ? load->charset : NULL;
+    KWView *v;
+
+    if (--load->pending)
+        return;
+    v = view_lookup(load->view);
+    if (v)
+        webkit_web_view_load_bytes(v->web_view, load->body, load->mime_type, charset, load->url);
+    document_load_free(load);
+}
+
+static void on_document_cookie_added(GObject *source, GAsyncResult *res, gpointer data)
+{
+    GError *error = NULL;
+
+    if (!webkit_cookie_manager_add_cookie_finish(WEBKIT_COOKIE_MANAGER(source), res, &error)) {
+        g_message("a cookie of Kodi's document is not kept: %s", error->message);
+        g_clear_error(&error);
+    }
+    document_load_step(data);
+}
+
+static void document_cookies_add(KWView *v, KWDocumentLoad *load, JSCValue *document)
+{
+    JSCValue *cookies = kw_value_member(document, "setCookies");
+    guint n = kw_value_length(cookies);
+    WebKitCookieManager *cm;
+    SoupCookie *cookie;
+    JSCValue *entry;
+    GUri *origin;
+    char *value;
+    guint i;
+
+    origin = g_uri_parse(load->url, SOUP_HTTP_URI_FLAGS, NULL);
+    cm = webkit_network_session_get_cookie_manager(v->session);
+    for (i = 0; origin && i < n; i++) {
+        entry = jsc_value_object_get_property_at_index(cookies, i);
+        value = jsc_value_is_string(entry) ? jsc_value_to_string(entry) : NULL;
+        cookie = value ? soup_cookie_parse(value, origin) : NULL;
+        if (cookie) {
+            load->pending++;
+            webkit_cookie_manager_add_cookie(cm, cookie, v->cancellable, on_document_cookie_added,
+                                             load);
+            soup_cookie_free(cookie);
+        }
+        g_free(value);
+        g_object_unref(entry);
+    }
+    g_clear_pointer(&origin, g_uri_unref);
+    g_clear_object(&cookies);
+}
+
+static void document_load(KWView *v, JSCValue *document, GPtrArray *bodies)
+{
+    GBytes *content = kw_value_body(document, "body", bodies);
+    KWDocumentLoad *load = g_new0(KWDocumentLoad, 1);
+
+    load->view = v->view;
+    kw_value_string(document, "url", &load->url);
+    kw_value_string(document, "mimeType", &load->mime_type);
+    kw_value_string(document, "charset", &load->charset);
+    if (!content || !load->url || !load->mime_type ||
+        !webkit_web_view_can_show_mime_type(v->web_view, load->mime_type)) {
+        view_error(v, "loadFailed", "Kodi's document has no body, URL or type the engine shows");
+        document_load_free(load);
+        return;
+    }
+    load->body = g_bytes_ref(content);
+    load->pending = 1;
+    document_cookies_add(v, load, document);
+    document_load_step(load);
+}
+
+static void op_channel_document(guint64 id, JSCValue *body, GPtrArray *bodies)
+{
+    KWView *v = view_of(body);
+    gint64 key = (gint64)id;
+    KWDocumentRequest *r;
+    JSCValue *document;
+    gpointer stolen;
+
+    if (!v)
+        return;
+    if (!g_hash_table_steal_extended(v->document_requests, &key, &stolen, (gpointer *)&r)) {
+        g_message("view %u: ignoring the answer to document request %" G_GUINT64_FORMAT
+                  ", which is not pending", v->view, id);
+        return;
+    }
+    g_free(stolen);
+
+    document = kw_value_member(body, "document");
+    if (document) {
+        g_free(v->handed_url);
+        v->handed_url = g_strdup(r->url);
+        webkit_policy_decision_ignore(r->decision);
+        document_load(v, document, bodies);
+    } else {
+        webkit_policy_decision_use(r->decision);
+    }
+    g_clear_object(&document);
+    document_request_free(r);
+}
+
 static void op_profile_clear(guint64 id, JSCValue *body, GPtrArray *bodies)
 {
     char *profile;
@@ -2751,6 +2990,7 @@ static const KWOperation kw_operations[] = {
     { KW_CHANNEL_EVENT, "navigation.stop", op_navigation_stop },
     { KW_CHANNEL_EVENT, "channel.script", op_channel_script },
     { KW_CHANNEL_REPLY, "channel.page", op_channel_page },
+    { KW_CHANNEL_REPLY, "channel.document", op_channel_document },
     { KW_CHANNEL_EVENT, "profile.clear", op_profile_clear },
     { KW_CHANNEL_EVENT, "filter.list", op_filter_list },
     { KW_CHANNEL_EVENT, "filter.remove", op_filter_remove },
