@@ -812,6 +812,16 @@ static void navigation_state_send(KWView *v)
     g_object_unref(body);
 }
 
+static void on_back_forward_list_changed(WebKitBackForwardList *list,
+                                         WebKitBackForwardListItem *item_added,
+                                         gpointer items_removed, gpointer user_data)
+{
+    (void)list;
+    (void)item_added;
+    (void)items_removed;
+    navigation_state_send(user_data);
+}
+
 static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event, gpointer user_data)
 {
     KWView *v = user_data;
@@ -829,10 +839,8 @@ static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event, gpointer
     if (event == WEBKIT_LOAD_COMMITTED)
         load_committed(v, webkit_web_view_get_uri(view));
 
-    if (event == WEBKIT_LOAD_COMMITTED || event == WEBKIT_LOAD_FINISHED) {
+    if (event == WEBKIT_LOAD_COMMITTED || event == WEBKIT_LOAD_FINISHED)
         v->load_provisional = FALSE;
-        navigation_state_send(v);
-    }
 
     if (event == WEBKIT_LOAD_FINISHED) {
         v->loading = FALSE;
@@ -2158,6 +2166,8 @@ static void view_free(gpointer data)
     g_free(v->page_request_prompt);
     if (v->web_view) {
         g_signal_handlers_disconnect_by_data(webkit_web_view_get_wpe_view(v->web_view), v);
+        g_signal_handlers_disconnect_by_data(
+            webkit_web_view_get_back_forward_list(v->web_view), v);
         g_signal_handlers_disconnect_by_data(v->web_view, v);
     }
     g_clear_object(&v->web_view);
@@ -2529,6 +2539,8 @@ static void view_signals_connect(KWView *v)
     g_signal_connect(v->web_view, "close", G_CALLBACK(on_close), v);
     g_signal_connect(v->web_view, "script-dialog", G_CALLBACK(on_script_dialog), v);
     g_signal_connect(v->web_view, "decide-policy", G_CALLBACK(on_decide_policy), v);
+    g_signal_connect(webkit_web_view_get_back_forward_list(v->web_view), "changed",
+                     G_CALLBACK(on_back_forward_list_changed), v);
     g_signal_connect(wpe_view, "resized", G_CALLBACK(on_view_resized), v);
     g_signal_connect(wpe_view, "event", G_CALLBACK(on_view_event), v);
 }
