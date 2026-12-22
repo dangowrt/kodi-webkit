@@ -2,12 +2,11 @@
 /*
  * Copyright (C) 2026 Daniel Golle <daniel@makrotopia.org>
  *
- * Compile a filter list in Adblock Plus syntax, read from stdin, into the
- * content filter store STORE, unless the store holds it already. Prints
- * "progress STAGE DONE TOTAL" lines while converting and compiling, the
- * stage being convert or compile, and then "id ID", the identifier the
- * list is stored under. With --idle the compile only takes CPU time no
- * other thread wants.
+ * Compile WebKit content blocker rules, read from stdin, into the content
+ * filter store STORE, unless the store holds them already. Prints
+ * "progress compile DONE TOTAL" lines while compiling, and then "id ID",
+ * the identifier the rules are stored under. With --idle the compile only
+ * takes CPU time no other thread wants.
  *
  * usage: kodi-webview-filter [--idle] STORE
  */
@@ -26,8 +25,6 @@
 
 #include <wpe/webkit.h>
 
-#include "filter-convert.h"
-
 #define PERMILLE 1000
 
 typedef struct {
@@ -36,7 +33,6 @@ typedef struct {
     GBytes *json;
     char *id;
     int status;
-    guint convert_permille;
     guint compile_permille;
 } FilterJob;
 
@@ -52,13 +48,6 @@ static void progress_report(const char *stage, guint *last, guint64 done, guint6
     *last = permille;
     printf("progress %s %" G_GUINT64_FORMAT " %" G_GUINT64_FORMAT "\n", stage, done, total);
     fflush(stdout);
-}
-
-static void convert_progress(guint done, guint total, gpointer data)
-{
-    FilterJob *job = data;
-
-    progress_report("convert", &job->convert_permille, done, total);
 }
 
 static guint64 value_count(const GValue *value)
@@ -158,35 +147,6 @@ static GBytes *stdin_read(void)
     return g_byte_array_free_to_bytes(buf);
 }
 
-static GBytes *list_convert(GBytes *list, FilterJob *job)
-{
-    FilterStats stats;
-    const char *text;
-    GString *json;
-    gsize len = 0;
-    guint count;
-    char *line;
-
-    text = g_bytes_get_data(list, &len);
-    if (!g_utf8_validate_len(text, len, NULL)) {
-        fprintf(stderr, "the list is not UTF-8 text\n");
-        return NULL;
-    }
-
-    json = filter_convert(text, len, &count, &stats, convert_progress, job);
-    line = filter_stats_format(&stats);
-    fprintf(stderr, "%u rules: %s\n", count, line);
-    g_free(line);
-
-    if (!count || count > FILTER_MAX_RULES) {
-        fprintf(stderr, "%u rules, WebKit takes 1 to %u\n", count, FILTER_MAX_RULES);
-        g_string_free(json, TRUE);
-        return NULL;
-    }
-
-    return g_string_free_to_bytes(json);
-}
-
 static void priority_idle(void)
 {
     struct rlimit nice_limit = { 0, 0 };
@@ -205,9 +165,8 @@ static void priority_idle(void)
 
 int main(int argc, char **argv)
 {
-    FilterJob job = { NULL, NULL, NULL, NULL, 1, G_MAXUINT, G_MAXUINT };
+    FilterJob job = { NULL, NULL, NULL, NULL, 1, G_MAXUINT };
     gboolean idle = argc == 3 && !strcmp(argv[1], "--idle");
-    GBytes *list;
 
     if (argc != 2 && !idle) {
         fprintf(stderr, "usage: %s [--idle] STORE\n", argv[0]);
@@ -221,12 +180,7 @@ int main(int argc, char **argv)
     if (idle)
         priority_idle();
 
-    list = stdin_read();
-    if (!list)
-        return 1;
-
-    job.json = list_convert(list, &job);
-    g_bytes_unref(list);
+    job.json = stdin_read();
     if (!job.json)
         return 1;
 

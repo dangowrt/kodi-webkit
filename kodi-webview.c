@@ -1611,7 +1611,7 @@ static void filter_job_progress(FilterJob *job, char **fields)
         GPOINTER_TO_UINT(g_hash_table_lookup(g_list_gen, job->name)) != job->generation)
         return;
 
-    if (strcmp(fields[1], "convert") && strcmp(fields[1], "compile"))
+    if (strcmp(fields[1], "compile"))
         return;
 
     if (!g_ascii_string_to_unsigned(fields[2], 10, 0, G_MAXUINT32, &done, NULL) ||
@@ -1906,14 +1906,14 @@ static void view_script_add(KWView *v, JSCValue *entry, GPtrArray *bodies)
 
 static void view_content_filter_add(KWView *v, JSCValue *entry, GPtrArray *bodies)
 {
-    GBytes *list = kw_value_body(entry, "list", bodies);
+    GBytes *list = kw_value_body(entry, "rules", bodies);
     guint generation;
     char *name;
     char *what;
 
     kw_value_string(entry, "name", &name);
     if (!id_valid(name) || !list) {
-        what = g_strdup_printf("content filter %s: invalid name or no list", name ? name : "");
+        what = g_strdup_printf("content filter %s: invalid name or no rules", name ? name : "");
         view_config_fail(v, what);
         g_free(what);
         g_free(name);
@@ -3080,7 +3080,7 @@ static void op_profile_clear(guint64 id, JSCValue *body, GPtrArray *bodies)
 
 static void op_filter_list(guint64 id, JSCValue *body, GPtrArray *bodies)
 {
-    GBytes *list = kw_value_body(body, "list", bodies);
+    GBytes *list = kw_value_body(body, "rules", bodies);
     guint generation;
     char *cached;
     char *name;
@@ -3088,7 +3088,7 @@ static void op_filter_list(guint64 id, JSCValue *body, GPtrArray *bodies)
     (void)id;
     kw_value_string(body, "name", &name);
     if (!id_valid(name) || !list) {
-        g_warning("content filter list %s: invalid name or no list", name ? name : "");
+        g_warning("content filter list %s: invalid name or no rules", name ? name : "");
         g_free(name);
         return;
     }

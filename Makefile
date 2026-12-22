@@ -47,14 +47,11 @@ channel.o: channel.c channel.h $(GENERATED)
 kodi-bridge-v1-protocol.o: kodi-bridge-v1-protocol.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPS_CFLAGS) -I. -c -o $@ kodi-bridge-v1-protocol.c
 
-kodi-webview-filter: kodi-webview-filter.o filter-convert.o
-	$(CC) $(CFLAGS) -o $@ kodi-webview-filter.o filter-convert.o $(LDFLAGS) $(FILTER_LIBS)
+kodi-webview-filter: kodi-webview-filter.o
+	$(CC) $(CFLAGS) -o $@ kodi-webview-filter.o $(LDFLAGS) $(FILTER_LIBS)
 
-kodi-webview-filter.o: kodi-webview-filter.c filter-convert.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(FILTER_CFLAGS) -I. -c -o $@ kodi-webview-filter.c
-
-filter-convert.o: filter-convert.c filter-convert.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(FILTER_CFLAGS) -I. -c -o $@ filter-convert.c
+kodi-webview-filter.o: kodi-webview-filter.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(FILTER_CFLAGS) -c -o $@ kodi-webview-filter.c
 
 libgstkodiaudiosink.so: kodiaudiosink.o
 	$(CC) $(CFLAGS) -fPIC -shared -o $@ kodiaudiosink.o $(LDFLAGS) $(SINK_LIBS)
