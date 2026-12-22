@@ -124,6 +124,7 @@ static gpointer receiver_run(gpointer data)
         uint32_t type;
         struct kodi_web_video_release release;
         struct kodi_web_video_decline decline;
+        struct kodi_web_video_accept accept;
     } message;
     GstKodiVideoSink *self = data;
     struct pollfd fds[2];
@@ -149,6 +150,10 @@ static gpointer receiver_run(gpointer data)
         else if (len == sizeof(message.decline) &&
             message.type == KODI_WEB_VIDEO_DECLINE)
             g_atomic_int_set(&self->declined, TRUE);
+        /* the player chose its sink by the formats of the hello reply */
+        else if (len == sizeof(message.accept) &&
+            message.type == KODI_WEB_VIDEO_ACCEPT && self->format_count)
+            g_atomic_int_set(&self->declined, FALSE);
     }
 
     /* Kodi lets go of every frame once the connection is gone */
