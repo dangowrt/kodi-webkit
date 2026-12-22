@@ -40,6 +40,7 @@
 
 #include <wpe/webkit.h>
 #include <wpe/wpe-platform.h>
+#include <wpe/headless/wpe-headless.h>
 #include <wpe/wayland/wpe-wayland.h>
 
 #include "channel.h"
@@ -923,20 +924,27 @@ static gboolean on_load_failed_tls(WebKitWebView *view, const char *failing_uri,
  * point of this client); let every other permission type fall through to the
  * default deny so a TV client is not a blanket-allow.
  */
+static gboolean permission_request_answer(WebKitPermissionRequest *request, const char *profile)
+{
+    const char *ks;
+
+    if (!WEBKIT_IS_MEDIA_KEY_SYSTEM_PERMISSION_REQUEST(request))
+        return FALSE;   /* default deny for all other permission types */
+
+    ks = webkit_media_key_system_permission_get_name(
+        WEBKIT_MEDIA_KEY_SYSTEM_PERMISSION_REQUEST(request));
+    g_message("permission: %s allowing media-key-system %s", profile, ks ? ks : "(unknown)");
+    webkit_permission_request_allow(request);
+    return TRUE;
+}
+
 static gboolean on_permission_request(WebKitWebView *view,
     WebKitPermissionRequest *request, gpointer user_data)
 {
-    (void)view;
     KWView *v = user_data;
-    if (WEBKIT_IS_MEDIA_KEY_SYSTEM_PERMISSION_REQUEST(request)) {
-        const char *ks = webkit_media_key_system_permission_get_name(
-            WEBKIT_MEDIA_KEY_SYSTEM_PERMISSION_REQUEST(request));
-        g_message("permission: %s allowing media-key-system %s",
-            v->profile, ks ? ks : "(unknown)");
-        webkit_permission_request_allow(request);
-        return TRUE;
-    }
-    return FALSE;   /* default deny for all other permission types */
+
+    (void)view;
+    return permission_request_answer(request, v->profile);
 }
 
 static void view_destroy(KWView *v, gboolean send_protocol_destroy);
@@ -3163,6 +3171,166 @@ static const KWOperation kw_operations[] = {
 };
 
 /* ------------------------------------------------------------------ */
+/* What the engine can do                                              */
+/* ------------------------------------------------------------------ */
+
+#define KW_CLEARKEY_PROBE \
+    "return navigator.requestMediaKeySystemAccess('org.w3.clearkey', [{videoCapabilities: [" \
+    "{contentType: 'video/mp4; codecs=\"avc1.42E01E\"'}, " \
+    "{contentType: 'video/webm; codecs=\"vp9\"'}]}]).then(() => true, () => false);"
+
+typedef struct {
+    WPEDisplay *display;
+    WebKitWebView *web_view;
+    gboolean asked;
+    gboolean done;
+} KWProbe;
+
+/* one per run; a late answer still finds it */
+static KWProbe g_probe;
+
+static void abilities_report(gboolean encrypted_media, gboolean cdm_from_kodi)
+{
+    JSCValue *body = kw_channel_object();
+    char *engine;
+
+    engine = g_strdup_printf("WPE WebKit %u.%u.%u", webkit_get_major_version(),
+                             webkit_get_minor_version(), webkit_get_micro_version());
+    kw_channel_set_string(body, "engine", engine);
+    kw_channel_set_boolean(body, "encryptedMedia", encrypted_media);
+    kw_channel_set_boolean(body, "cdmFromKodi", cdm_from_kodi);
+    kw_channel_event("engine.abilities", body, NULL);
+    g_object_unref(body);
+    g_message("engine: %s, encrypted media %s, Widevine CDM from Kodi %s", engine,
+              encrypted_media ? "yes" : "no", cdm_from_kodi ? "yes" : "no");
+    g_free(engine);
+    kw_channel_ready();
+}
+
+/* WebKit lists a feature only where it was built with it */
+static gboolean engine_has_feature(const char *identifier)
+{
+    WebKitFeatureList *features = webkit_settings_get_all_features();
+    gboolean found = FALSE;
+    gsize i;
+
+    for (i = 0; i < webkit_feature_list_get_length(features) && !found; i++)
+        found = !g_strcmp0(webkit_feature_get_identifier(webkit_feature_list_get(features, i)),
+                           identifier);
+    webkit_feature_list_unref(features);
+    return found;
+}
+
+static gboolean probe_free(gpointer data)
+{
+    KWProbe *probe = data;
+
+    g_clear_object(&probe->web_view);
+    g_clear_object(&probe->display);
+    return G_SOURCE_REMOVE;
+}
+
+/* the view goes once WebKit has left the call that ended the probe */
+static void probe_finish(KWProbe *probe, gboolean cdm_from_kodi)
+{
+    if (probe->done)
+        return;
+
+    probe->done = TRUE;
+    g_signal_handlers_disconnect_by_data(probe->web_view, probe);
+    g_idle_add(probe_free, probe);
+    abilities_report(TRUE, cdm_from_kodi);
+}
+
+static void on_probe_answer(GObject *source, GAsyncResult *res, gpointer data)
+{
+    GError *error = NULL;
+    JSCValue *value;
+
+    value = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(source), res,
+                                                                  &error);
+    if (error) {
+        g_warning("engine: the key system probe failed: %s", error->message);
+        g_error_free(error);
+    }
+    probe_finish(data, value && jsc_value_is_boolean(value) && jsc_value_to_boolean(value));
+    g_clear_object(&value);
+}
+
+static void on_probe_load_changed(WebKitWebView *view, WebKitLoadEvent event, gpointer data)
+{
+    KWProbe *probe = data;
+
+    if (event != WEBKIT_LOAD_FINISHED || probe->asked)
+        return;
+
+    probe->asked = TRUE;
+    webkit_web_view_call_async_javascript_function(view, KW_CLEARKEY_PROBE, -1, NULL, NULL, NULL,
+                                                   NULL, on_probe_answer, probe);
+}
+
+static gboolean on_probe_load_failed(WebKitWebView *view, WebKitLoadEvent event,
+                                     const char *failing_uri, GError *error, gpointer data)
+{
+    (void)view;
+    (void)event;
+    (void)failing_uri;
+    g_warning("engine: the key system probe cannot load: %s", error ? error->message : "");
+    probe_finish(data, FALSE);
+    return TRUE;
+}
+
+static gboolean on_probe_permission_request(WebKitWebView *view,
+                                            WebKitPermissionRequest *request, gpointer data)
+{
+    (void)view;
+    (void)data;
+    return permission_request_answer(request, "key system probe");
+}
+
+static void on_probe_terminated(WebKitWebView *view, WebKitWebProcessTerminationReason reason,
+                                gpointer data)
+{
+    (void)view;
+    g_warning("engine: the web process of the key system probe ended (%d)", reason);
+    probe_finish(data, FALSE);
+}
+
+/* on this port only the external CDM, which also loads Kodi's Widevine CDM, offers ClearKey */
+static void abilities_find(void)
+{
+    WebKitNetworkSession *session;
+    WebKitSettings *settings;
+    KWProbe *probe;
+
+    /* the preference EncryptedMediaAPIEnabled: feature identifiers drop the "Enabled" */
+    if (!engine_has_feature("EncryptedMediaAPI")) {
+        abilities_report(FALSE, FALSE);
+        return;
+    }
+
+    probe = &g_probe;
+    probe->display = wpe_display_headless_new();
+    session = webkit_network_session_new_ephemeral();
+    settings = webkit_settings_new_with_settings("enable-encrypted-media", TRUE, NULL);
+    probe->web_view = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
+        "network-session", session,
+        "settings", settings,
+        "display", probe->display,
+        NULL));
+    g_object_unref(settings);
+    g_object_unref(session);
+
+    g_signal_connect(probe->web_view, "load-changed", G_CALLBACK(on_probe_load_changed), probe);
+    g_signal_connect(probe->web_view, "load-failed", G_CALLBACK(on_probe_load_failed), probe);
+    g_signal_connect(probe->web_view, "web-process-terminated",
+                     G_CALLBACK(on_probe_terminated), probe);
+    g_signal_connect(probe->web_view, "permission-request",
+                     G_CALLBACK(on_probe_permission_request), probe);
+    webkit_web_view_load_html(probe->web_view, "<!DOCTYPE html><html></html>", NULL);
+}
+
+/* ------------------------------------------------------------------ */
 /* Application                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -3235,7 +3403,7 @@ static void activate(GApplication *application, gpointer user_data)
         g_application_quit(application);
         return;
     }
-    kw_channel_ready();
+    abilities_find();
 }
 
 static gboolean quit_on_signal(gpointer app)
