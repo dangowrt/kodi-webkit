@@ -91,6 +91,8 @@ static GQueue g_filter_running = G_QUEUE_INIT;
 
 /* pages show their video on Kodi's plane, which the page covers where it paints */
 static gboolean g_video_plane = FALSE;
+/* pages play their audio through Kodi's audio engine */
+static gboolean g_audio_to_kodi = FALSE;
 static gboolean g_disk_cache = TRUE;
 static WebKitColor g_transparent = { 0.0, 0.0, 0.0, 0.0 };
 
@@ -3213,11 +3215,15 @@ static void abilities_report(gboolean encrypted_media, gboolean cdm_from_kodi)
     kw_channel_set_boolean(body, "encryptedMedia", encrypted_media);
     kw_channel_set_boolean(body, "cdmFromKodi", cdm_from_kodi);
     kw_channel_set_boolean(body, "uplink", uplink);
+    kw_channel_set_boolean(body, "audioToKodi", g_audio_to_kodi);
+    kw_channel_set_boolean(body, "videoToKodi", g_video_plane);
     kw_channel_event("engine.abilities", body, NULL);
     g_object_unref(body);
-    g_message("engine: %s, encrypted media %s, Widevine CDM from Kodi %s, uplinks %s", engine,
+    g_message("engine: %s, encrypted media %s, Widevine CDM from Kodi %s, uplinks %s, "
+              "audio to Kodi %s, video to Kodi %s", engine,
               encrypted_media ? "yes" : "no", cdm_from_kodi ? "yes" : "no",
-              uplink ? "yes" : "no");
+              uplink ? "yes" : "no", g_audio_to_kodi ? "yes" : "no",
+              g_video_plane ? "yes" : "no");
     g_free(engine);
     kw_channel_ready();
 }
@@ -3430,6 +3436,16 @@ static gboolean quit_on_signal(gpointer app)
 /* Above every system audio sink, pulsesink being PRIMARY + 10. */
 #define KW_AUDIO_SINK_RANK (GST_RANK_PRIMARY + 100)
 
+static gboolean sink_installed(const char *name)
+{
+    GstPluginFeature *feature = gst_registry_lookup_feature(gst_registry_get(), name);
+
+    if (!feature)
+        return FALSE;
+    gst_object_unref(feature);
+    return TRUE;
+}
+
 static void kw_route_audio_to_kodi(void)
 {
     const char *path = g_getenv(KODI_WEB_AUDIO_ENV);
@@ -3438,6 +3454,10 @@ static void kw_route_audio_to_kodi(void)
 
     if (!path || !g_file_test(path, G_FILE_TEST_EXISTS)) {
         g_message("audio: no Kodi audio socket, pages use the system audio sink");
+        return;
+    }
+    if (!sink_installed("kodiaudiosink")) {
+        g_message("audio: no kodiaudiosink, pages use the system audio sink");
         return;
     }
 
@@ -3451,6 +3471,7 @@ static void kw_route_audio_to_kodi(void)
         rank = g_strdup_printf("kodiaudiosink:%d", KW_AUDIO_SINK_RANK);
     g_setenv("GST_PLUGIN_FEATURE_RANK", rank, TRUE);
     g_free(rank);
+    g_audio_to_kodi = TRUE;
 
     g_message("audio: pages play through Kodi at %s", path);
 }
@@ -3461,6 +3482,10 @@ static void kw_route_video_to_kodi(void)
 
     if (!path || !g_file_test(path, G_FILE_TEST_EXISTS)) {
         g_message("video: no Kodi video socket, pages draw their video");
+        return;
+    }
+    if (!sink_installed("kodivideosink")) {
+        g_message("video: no kodivideosink, pages draw their video");
         return;
     }
 
