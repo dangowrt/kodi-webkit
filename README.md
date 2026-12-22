@@ -6,8 +6,7 @@ its pages over the web channel that Kodi's `kodi_bridge_v1` protocol
 carries (`protocol/`, MIT, from Kodi). The messages of the channel are
 those of Kodi's `xbmc/web/WebChannel.h`, and these besides:
 
-- Kodi to the client: in the setup of `view.open`, `uplink` and
-  `softwareVideoDecoding`; `navigation.back`, `navigation.forward`,
+- Kodi to the client: `navigation.back`, `navigation.forward`,
   `navigation.reload` and `navigation.stop` (`view`); `profile.clear`
   (`profile`) and `engine.layoutDirection` (`rightToLeft`).
 - The client to Kodi: `navigation.url` (`view`, `url`), `navigation.title`

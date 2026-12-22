@@ -3191,6 +3191,7 @@ static KWProbe g_probe;
 
 static void abilities_report(gboolean encrypted_media, gboolean cdm_from_kodi)
 {
+    gboolean uplink = session_property_exists("uplink");
     JSCValue *body = kw_channel_object();
     char *engine;
 
@@ -3199,10 +3200,12 @@ static void abilities_report(gboolean encrypted_media, gboolean cdm_from_kodi)
     kw_channel_set_string(body, "engine", engine);
     kw_channel_set_boolean(body, "encryptedMedia", encrypted_media);
     kw_channel_set_boolean(body, "cdmFromKodi", cdm_from_kodi);
+    kw_channel_set_boolean(body, "uplink", uplink);
     kw_channel_event("engine.abilities", body, NULL);
     g_object_unref(body);
-    g_message("engine: %s, encrypted media %s, Widevine CDM from Kodi %s", engine,
-              encrypted_media ? "yes" : "no", cdm_from_kodi ? "yes" : "no");
+    g_message("engine: %s, encrypted media %s, Widevine CDM from Kodi %s, uplinks %s", engine,
+              encrypted_media ? "yes" : "no", cdm_from_kodi ? "yes" : "no",
+              uplink ? "yes" : "no");
     g_free(engine);
     kw_channel_ready();
 }
