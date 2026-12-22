@@ -40,7 +40,10 @@
  * releases the frames it has and every frame it still receives without
  * showing them. Once the planes are free again, it sends ACCEPT to that sink.
  * A sink that says HELLO while Kodi declines frames is offered no format and
- * gets none later; its video is shown by other means.
+ * gets none later; its video is shown by other means. While Kodi is freeing
+ * its display planes for a page's video, it holds its reply to a sink's
+ * HELLO until they are free, and then offers the formats, or until it no
+ * longer frees them, and then offers none.
  *
  * One sink at a time holds the display plane: the first to say HELLO while
  * Kodi accepts frames, from that HELLO until its connection closes. A sink
