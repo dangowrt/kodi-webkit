@@ -14,9 +14,8 @@ those of Kodi's `xbmc/web/WebChannel.h`, and these besides:
   `navigation.state` (`view`, `canGoBack`, `canGoForward`), `navigation.error`
   (`view`, `code`, `message`), `view.favicon` (`view`, `width`, `height`,
   `stride`, `pixels`, premultiplied ARGB8888), `view.exit` (`view`),
-  `media.state` (`view`, `video`, `audio`, `paused`), `input.textField`
-  (`view`, `text`), `filter.progress` (`name`, `stage`, `done`, `total`) and
-  `profile.cleared` (`profile`).
+  `media.state` (`view`, `video`, `audio`, `paused`), `filter.progress`
+  (`name`, `stage`, `done`, `total`) and `profile.cleared` (`profile`).
 
 The views of a storage profile share its network session; a view that
 names no profile gets `default`, which keeps nothing across runs.

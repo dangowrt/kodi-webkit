@@ -201,7 +201,6 @@ typedef struct {
     "av01*,av1,x-av1,theora\""
 
 #define KW_MEDIA_WORLD "kodi-media"
-#define KW_KEYBOARD_WORLD "kodi-keyboard"
 
 typedef struct {
     const char *file;
@@ -215,7 +214,6 @@ static const KWScript kw_scripts[] = {
     { "decoding-info.js", WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, NULL },
     /* its own world: pages can neither see nor post to its handler */
     { "media.js", WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, KW_MEDIA_WORLD },
-    { "keyboard.js", WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, KW_KEYBOARD_WORLD },
 };
 
 /* an event of the view that carries nothing but the view */
@@ -700,25 +698,6 @@ static void on_kodi_message(WebKitUserContentManager *ucm, JSCValue *value, gpoi
     else if (!strcmp(message, "retry"))
         view_retry(user_data);
     g_free(message);
-}
-
-static void on_keyboard_message(WebKitUserContentManager *ucm, JSCValue *value,
-    gpointer user_data)
-{
-    KWView *v = user_data;
-    JSCValue *body;
-    char *text;
-
-    (void)ucm;
-    if (!v->binding || !jsc_value_is_string(value))
-        return;
-
-    text = jsc_value_to_string(value);
-    body = kw_channel_view_object(v->view);
-    kw_channel_set_string(body, "text", text);
-    kw_channel_event("input.textField", body, NULL);
-    g_object_unref(body);
-    g_free(text);
 }
 
 static gboolean on_script_dialog(WebKitWebView *view, WebKitScriptDialog *dialog,
@@ -2443,10 +2422,6 @@ static void view_scripts_add(KWView *v)
     webkit_user_content_manager_register_script_message_handler(v->ucm, "kodi", NULL);
     webkit_user_content_manager_register_script_message_handler(v->ucm, "kodimedia",
                                                                 KW_MEDIA_WORLD);
-    g_signal_connect(v->ucm, "script-message-received::kodikeyboard",
-                     G_CALLBACK(on_keyboard_message), v);
-    webkit_user_content_manager_register_script_message_handler(v->ucm, "kodikeyboard",
-                                                                KW_KEYBOARD_WORLD);
 
     for (i = 0; i < G_N_ELEMENTS(kw_scripts); i++) {
         script = script_load(&kw_scripts[i]);
