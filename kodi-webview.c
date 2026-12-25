@@ -3000,8 +3000,11 @@ static gboolean resource_finish(WebKitURISchemeRequest *request, JSCValue *resou
     GPtrArray *bodies)
 {
     GBytes *content = kw_value_body(resource, "body", bodies);
+    WebKitURISchemeResponse *response;
+    SoupMessageHeaders *headers;
     char *content_type = NULL;
     GInputStream *stream;
+    gboolean no_store;
     char *mime_type;
     char *charset;
 
@@ -3009,14 +3012,23 @@ static gboolean resource_finish(WebKitURISchemeRequest *request, JSCValue *resou
         return FALSE;
     kw_value_string(resource, "mimeType", &mime_type);
     kw_value_string(resource, "charset", &charset);
+    kw_value_boolean(resource, "noStore", &no_store);
     if (mime_type && *mime_type && charset && *charset)
         content_type = g_strdup_printf("%s; charset=%s", mime_type, charset);
     else if (mime_type && *mime_type)
         content_type = g_strdup(mime_type);
 
     stream = g_memory_input_stream_new_from_bytes(content);
-    webkit_uri_scheme_request_finish(request, stream, (gint64)g_bytes_get_size(content),
-                                     content_type);
+    response = webkit_uri_scheme_response_new(stream, (gint64)g_bytes_get_size(content));
+    if (content_type)
+        webkit_uri_scheme_response_set_content_type(response, content_type);
+    if (no_store) {
+        headers = soup_message_headers_new(SOUP_MESSAGE_HEADERS_RESPONSE);
+        soup_message_headers_append(headers, "Cache-Control", "no-store");
+        webkit_uri_scheme_response_set_http_headers(response, headers);
+    }
+    webkit_uri_scheme_request_finish_with_response(request, response);
+    g_object_unref(response);
     g_object_unref(stream);
     g_free(content_type);
     g_free(mime_type);
