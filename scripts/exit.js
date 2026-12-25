@@ -1,4 +1,4 @@
-(function () {
+(function (secret) {
   var kodi = window.webkit.messageHandlers.kodi;
-  window.close = function () { kodi.postMessage('exit'); };
-})();
+  window.close = function () { kodi.postMessage('exit:' + secret); };
+})

@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <unistd.h>
 
 #include <gio/gio.h>
@@ -167,6 +168,7 @@ typedef struct {
     gboolean load_provisional;
     char *failed_uri;
     char *retry_uri;
+    char *message_secret;           /* carried by the view's kodi messages    */
     gboolean exit_sent;
     GHashTable *media_frames;
     gboolean playing_audio;
@@ -202,18 +204,22 @@ typedef struct {
 
 #define KW_MEDIA_WORLD "kodi-media"
 
+/* 128 bits, as Kodi's own tokens */
+#define KW_SECRET_BYTES 16
+
 typedef struct {
     const char *file;
     WebKitUserContentInjectedFrames frames;
     const char *world;
+    gboolean takes_secret;          /* a function called with the secret      */
 } KWScript;
 
 static const KWScript kw_scripts[] = {
     /* window.close() of the top document asks Kodi to leave the app */
-    { "exit.js", WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, NULL },
-    { "decoding-info.js", WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, NULL },
+    { "exit.js", WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, NULL, TRUE },
+    { "decoding-info.js", WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, NULL, FALSE },
     /* its own world: pages can neither see nor post to its handler */
-    { "media.js", WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, KW_MEDIA_WORLD },
+    { "media.js", WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, KW_MEDIA_WORLD, FALSE },
 };
 
 /* an event of the view that carries nothing but the view */
@@ -685,18 +691,41 @@ static void view_exit(KWView *v)
     view_event(v, "view.exit");
 }
 
+static gboolean secret_matches(const char *secret, const char *candidate)
+{
+    gsize len = strlen(secret);
+    guchar diff = 0;
+    gsize i;
+
+    if (strlen(candidate) != len)
+        return FALSE;
+    for (i = 0; i < len; i++)
+        diff |= (guchar)(secret[i] ^ candidate[i]);
+    return !diff;
+}
+
+static gboolean kodi_message_is(const KWView *v, const char *message, const char *name)
+{
+    gsize len = strlen(name);
+
+    if (!v->message_secret || strncmp(message, name, len) || message[len] != ':')
+        return FALSE;
+    return secret_matches(v->message_secret, message + len + 1);
+}
+
 static void on_kodi_message(WebKitUserContentManager *ucm, JSCValue *value, gpointer user_data)
 {
+    KWView *v = user_data;
     char *message;
 
     (void)ucm;
     if (!jsc_value_is_string(value))
         return;
     message = jsc_value_to_string(value);
-    if (!strcmp(message, "exit"))
-        view_exit(user_data);
-    else if (!strcmp(message, "retry"))
-        view_retry(user_data);
+    if (kodi_message_is(v, message, "exit"))
+        view_exit(v);
+    else if (kodi_message_is(v, message, "retry"))
+        view_retry(v);
     g_free(message);
 }
 
@@ -841,9 +870,12 @@ static const char ERROR_PAGE_HEAD[] =
     "button:focus{background:#e8e8e8;color:#101418;outline:none}"
     "</style></head><body><p>";
 
-static const char ERROR_PAGE_TAIL[] =
+static const char ERROR_PAGE_RETRY[] =
     "</p><button autofocus "
-    "onclick=\"window.webkit.messageHandlers.kodi.postMessage('retry')\">"
+    "onclick=\"window.webkit.messageHandlers.kodi.postMessage('retry:";
+
+static const char ERROR_PAGE_TAIL[] =
+    "')\">"
     "&#x21bb;</button>"
     "<script>document.querySelector('button').focus();</script>"
     "</body></html>";
@@ -854,7 +886,8 @@ static void error_page_show(KWView *v, const char *failing_uri, const char *mess
     char *text;
 
     text = g_markup_escape_text(message, -1);
-    html = g_strconcat(ERROR_PAGE_HEAD, text, ERROR_PAGE_TAIL, NULL);
+    html = g_strconcat(ERROR_PAGE_HEAD, text, ERROR_PAGE_RETRY,
+                       v->message_secret ? v->message_secret : "", ERROR_PAGE_TAIL, NULL);
     g_free(v->failed_uri);
     v->failed_uri = g_strdup(failing_uri);
     webkit_web_view_load_alternate_html(v->web_view, html, failing_uri, NULL);
@@ -2170,6 +2203,7 @@ static void view_free(gpointer data)
     g_free(v->pending_url);
     g_free(v->failed_uri);
     g_free(v->retry_uri);
+    g_free(v->message_secret);
     g_free(v->handed_url);
     g_free(v->profile);
     g_free(v);
@@ -2384,19 +2418,43 @@ static gboolean profile_session_release(const char *profile)
     return TRUE;
 }
 
-static WebKitUserScript *script_load(const KWScript *s)
+static char *secret_new(void)
+{
+    guint8 bytes[KW_SECRET_BYTES];
+    char *hex;
+    gsize i;
+
+    if (getrandom(bytes, sizeof(bytes), 0) != (ssize_t)sizeof(bytes)) {
+        g_warning("getrandom: %s", g_strerror(errno));
+        return NULL;
+    }
+    hex = g_malloc(sizeof(bytes) * 2 + 1);
+    for (i = 0; i < sizeof(bytes); i++)
+        g_snprintf(hex + i * 2, 3, "%02x", bytes[i]);
+    return hex;
+}
+
+static WebKitUserScript *script_load(const KWScript *s, const char *secret)
 {
     WebKitUserScript *script;
     GError *error = NULL;
+    char *called;
     char *source;
     char *path;
 
+    if (s->takes_secret && !secret)
+        return NULL;
     path = g_build_filename(KW_SCRIPT_DIR, s->file, NULL);
     if (!g_file_get_contents(path, &source, NULL, &error)) {
         g_warning("user script %s: %s", path, error->message);
         g_error_free(error);
         g_free(path);
         return NULL;
+    }
+    if (s->takes_secret) {
+        called = g_strdup_printf("%s('%s');\n", source, secret);
+        g_free(source);
+        source = called;
     }
 
     if (s->world)
@@ -2424,7 +2482,7 @@ static void view_scripts_add(KWView *v)
                                                                 KW_MEDIA_WORLD);
 
     for (i = 0; i < G_N_ELEMENTS(kw_scripts); i++) {
-        script = script_load(&kw_scripts[i]);
+        script = script_load(&kw_scripts[i], v->message_secret);
         if (!script)
             continue;
         webkit_user_content_manager_add_script(v->ucm, script);
@@ -2453,6 +2511,7 @@ static KWView *view_new(guint view, const char *profile)
     v->resource_requests = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free,
                                                  resource_request_fail);
     v->cancellable = g_cancellable_new();
+    v->message_secret = secret_new();
     return v;
 }
 
