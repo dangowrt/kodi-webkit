@@ -20,8 +20,22 @@ those of Kodi's `xbmc/web/WebChannel.h`, and these besides:
 The views of a storage profile share its network session; a view that
 names no profile gets `default`, which keeps nothing across runs.
 
-Build with `make` and `make install`; needs WPE WebKit 2.x, wayland-client
-and GStreamer.
+Build and install it from the `kodi-web-views` branch:
+
+```
+git clone -b kodi-web-views https://github.com/dangowrt/kodi-webkit.git
+make -C kodi-webkit
+make -C kodi-webkit install
+```
+
+It needs WPE WebKit 2.x (`wpe-webkit-2.0`), `wayland-client`,
+`wayland-scanner` and GStreamer with its audio, video and allocators
+libraries. Page video on Kodi's video plane, a Widevine CDM from Kodi and
+the uplink need the WPE WebKit changes that section 3 of Kodi's Linux
+notes (`docs/web-views/README.Linux.md`) names. `make install` puts
+`kodi-webview` in `BINDIR`, `kodi-webview-filter` in `LIBEXECDIR`, the
+GStreamer sinks `kodiaudiosink` and `kodivideosink` in `GSTPLUGINDIR` and
+the user scripts in `SCRIPTDIR`.
 
 Where the Widevine CDM only loads with a library preloaded, as on musl with
 gcompat's `libgcompat-ifunc.so.0`, name it in `WIDEVINE_PRELOAD` when building:
