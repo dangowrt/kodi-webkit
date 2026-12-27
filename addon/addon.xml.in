@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<addon id="webengine.wpewebkit"
+       name="WPE WebKit"
+       version="@VERSION@"
+       provider-name="Daniel Golle">
+  <requires>
+    <import addon="kodi.webengine.bridge" version="1.0.0"/>
+  </requires>
+  <extension point="kodi.webengine" library_linux="kodi-webview"/>
+  <extension point="xbmc.addon.metadata">
+    <platform>linux</platform>
+    <summary lang="en_GB">WPE WebKit shows Kodi's web pages</summary>
+    <license>GPL-2.0-or-later</license>
+  </extension>
+</addon>

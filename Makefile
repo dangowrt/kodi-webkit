@@ -1,11 +1,13 @@
 PKG_CONFIG ?= pkg-config
 WAYLAND_SCANNER ?= wayland-scanner
 PREFIX ?= /usr
-BINDIR ?= $(PREFIX)/bin
 LIBDIR ?= $(PREFIX)/lib
 LIBEXECDIR ?= $(PREFIX)/libexec
 GSTPLUGINDIR ?= $(LIBDIR)/gstreamer-1.0
 SCRIPTDIR ?= $(PREFIX)/share/kodi-webkit/scripts
+KODI_LIBDIR ?= $(LIBDIR)/kodi
+KODI_DATADIR ?= $(PREFIX)/share/kodi
+VERSION ?= 1.0.0
 CFLAGS ?= -O2
 # library the web process preloads to load the Widevine CDM, if any
 WIDEVINE_PRELOAD ?=
@@ -27,8 +29,9 @@ VSINK_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(VSINK_DEPS))
 VSINK_LIBS := $(shell $(PKG_CONFIG) --libs $(VSINK_DEPS))
 
 GENERATED := kodi-bridge-v1-client-protocol.h kodi-bridge-v1-protocol.c
+ADDON_ID := webengine.wpewebkit
 
-all: kodi-webview kodi-webview-filter libgstkodiaudiosink.so libgstkodivideosink.so
+all: kodi-webview kodi-webview-filter libgstkodiaudiosink.so libgstkodivideosink.so addon/addon.xml
 
 kodi-webview: kodi-webview.o channel.o kodi-bridge-v1-protocol.o
 	$(CC) $(CFLAGS) -o $@ kodi-webview.o channel.o kodi-bridge-v1-protocol.o $(LDFLAGS) $(DEPS_LIBS)
@@ -71,8 +74,12 @@ kodi-bridge-v1-client-protocol.h: protocol/kodi-bridge-v1.xml
 kodi-bridge-v1-protocol.c: protocol/kodi-bridge-v1.xml
 	$(WAYLAND_SCANNER) private-code $< $@
 
+addon/addon.xml: addon/addon.xml.in Makefile
+	sed 's/@VERSION@/$(VERSION)/' $< > $@
+
 install: all
-	install -D -m 0755 kodi-webview $(DESTDIR)$(BINDIR)/kodi-webview
+	install -D -m 0755 kodi-webview $(DESTDIR)$(KODI_LIBDIR)/addons/$(ADDON_ID)/kodi-webview
+	install -D -m 0644 addon/addon.xml $(DESTDIR)$(KODI_DATADIR)/addons/$(ADDON_ID)/addon.xml
 	install -D -m 0755 kodi-webview-filter $(DESTDIR)$(LIBEXECDIR)/kodi-webview-filter
 	install -D -m 0755 libgstkodiaudiosink.so $(DESTDIR)$(GSTPLUGINDIR)/libgstkodiaudiosink.so
 	install -D -m 0755 libgstkodivideosink.so $(DESTDIR)$(GSTPLUGINDIR)/libgstkodivideosink.so
@@ -80,6 +87,7 @@ install: all
 	install -m 0644 scripts/*.js $(DESTDIR)$(SCRIPTDIR)/
 
 clean:
-	rm -f kodi-webview kodi-webview-filter libgstkodiaudiosink.so libgstkodivideosink.so $(GENERATED) *.o
+	rm -f kodi-webview kodi-webview-filter libgstkodiaudiosink.so libgstkodivideosink.so $(GENERATED) *.o \
+		addon/addon.xml
 
 .PHONY: all install clean
