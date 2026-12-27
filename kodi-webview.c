@@ -8,12 +8,12 @@
  * (protocol/kodi-bridge-v1.xml, channel.h). Built on the WPE GLib API with
  * the WPEPlatform Wayland backend.
  *
- * Runtime model: Kodi spawns this binary with NO arguments, environment
- * WPE_PLATFORM=wayland and an inherited WAYLAND_SOCKET. The browser is the
- * Wayland client. Kodi names every view by a number of its own; a view's
- * surface is bound to that number with create_view, and everything else,
- * Kodi's commands as well as what the views report, travels as messages
- * of the channel (kw_operations below, and the kw_channel_event() calls).
+ * Runtime model: Kodi spawns this binary with NO arguments and an
+ * inherited WAYLAND_SOCKET. The browser is the Wayland client. Kodi names
+ * every view by a number of its own; a view's surface is bound to that
+ * number with create_view, and everything else, Kodi's commands as well as
+ * what the views report, travels as messages of the channel (kw_operations
+ * below, and the kw_channel_event() calls).
  *
  * Wayland integration: WPE owns the wl_display. We fetch it with
  * wpe_display_wayland_get_wl_display(), create our OWN wl_registry on it to
