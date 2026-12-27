@@ -237,6 +237,30 @@ static void view_event(KWView *v, const char *op)
     g_object_unref(body);
 }
 
+static void view_video_send(KWView *v)
+{
+    guint64 page_id = webkit_web_view_get_page_id(v->web_view);
+    JSCValue *body;
+    char *id;
+
+    if (!g_video_plane || !page_id)
+        return;
+
+    body = kw_channel_view_object(v->view);
+    id = g_strdup_printf("%" G_GUINT64_FORMAT, page_id);
+    kw_channel_set_string(body, "videoId", id);
+    kw_channel_event("view.video", body, NULL);
+    g_object_unref(body);
+    g_free(id);
+}
+
+static void on_notify_page_id(WebKitWebView *view, GParamSpec *pspec, gpointer user_data)
+{
+    (void)view;
+    (void)pspec;
+    view_video_send(user_data);
+}
+
 static void view_error(KWView *v, const char *code, const char *message)
 {
     JSCValue *body = kw_channel_view_object(v->view);
@@ -2599,6 +2623,7 @@ static void view_signals_connect(KWView *v)
         G_CALLBACK(on_permission_request), v);
     g_signal_connect(v->web_view, "notify::is-playing-audio",
                      G_CALLBACK(on_notify_playing_audio), v);
+    g_signal_connect(v->web_view, "notify::page-id", G_CALLBACK(on_notify_page_id), v);
     g_signal_connect(v->web_view, "close", G_CALLBACK(on_close), v);
     g_signal_connect(v->web_view, "script-dialog", G_CALLBACK(on_script_dialog), v);
     g_signal_connect(v->web_view, "decide-policy", G_CALLBACK(on_decide_policy), v);
@@ -2671,6 +2696,7 @@ static void view_open(guint view, const char *profile, JSCValue *setup, GPtrArra
         return;
     }
     view_event(v, "view.created");
+    view_video_send(v);
     view_setup_apply(v, setup, bodies);
 }
 

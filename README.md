@@ -88,7 +88,9 @@ those it does not find. With WPE WebKit as released:
 The GStreamer sinks work with either engine. Without `kodiaudiosink`, or
 where Kodi offers no audio socket, GStreamer plays a page's audio on the
 system's audio device; without `kodivideosink`, or where Kodi offers no
-video socket, the engine draws the video with GL.
+video socket, the engine draws the video with GL. `kodivideosink` names its
+page to Kodi when it connects and `kodi-webview` reports each view's
+identifier (`view.video`), so Kodi tells the views' video apart.
 
 Where the Widevine CDM only loads with a library preloaded, as on musl with
 gcompat's `libgcompat-ifunc.so.0`, name it in `WIDEVINE_PRELOAD` when building:

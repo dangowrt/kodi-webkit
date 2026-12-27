@@ -58,11 +58,13 @@ struct _GstKodiVideoSink {
     GstVideoInfoDmaDrm drm_info;
 
     struct kodi_web_video_rect rect;
+    guint64 page_id;
 };
 
 enum {
     PROP_0,
     PROP_RECTANGLE,
+    PROP_PAGE_ID,
 };
 
 G_DEFINE_TYPE(GstKodiVideoSink, gst_kodi_video_sink, GST_TYPE_VIDEO_SINK)
@@ -74,19 +76,10 @@ static void rect_send(GstKodiVideoSink *self)
         GST_WARNING_OBJECT(self, "cannot place Kodi's video: %s", g_strerror(errno));
 }
 
-static void gst_kodi_video_sink_set_property(GObject *object, guint id,
-    const GValue *value, GParamSpec *pspec)
+static void rect_set(GstKodiVideoSink *self, const char *text)
 {
     struct kodi_web_video_rect rect = { KODI_WEB_VIDEO_RECT, 0, 0, 0, 0 };
-    GstKodiVideoSink *self = GST_KODI_VIDEO_SINK(object);
-    const char *text;
 
-    if (id != PROP_RECTANGLE) {
-        G_OBJECT_WARN_INVALID_PROPERTY_ID(object, id, pspec);
-        return;
-    }
-
-    text = g_value_get_string(value);
     if (!text || sscanf(text, "%d,%d,%d,%d", &rect.x, &rect.y, &rect.width,
             &rect.height) != 4)
         return;
@@ -97,18 +90,41 @@ static void gst_kodi_video_sink_set_property(GObject *object, guint id,
     rect_send(self);
 }
 
+static void gst_kodi_video_sink_set_property(GObject *object, guint id,
+    const GValue *value, GParamSpec *pspec)
+{
+    GstKodiVideoSink *self = GST_KODI_VIDEO_SINK(object);
+
+    switch (id) {
+    case PROP_RECTANGLE:
+        rect_set(self, g_value_get_string(value));
+        break;
+    case PROP_PAGE_ID:
+        self->page_id = g_value_get_uint64(value);
+        break;
+    default:
+        G_OBJECT_WARN_INVALID_PROPERTY_ID(object, id, pspec);
+        break;
+    }
+}
+
 static void gst_kodi_video_sink_get_property(GObject *object, guint id,
     GValue *value, GParamSpec *pspec)
 {
     GstKodiVideoSink *self = GST_KODI_VIDEO_SINK(object);
 
-    if (id != PROP_RECTANGLE) {
+    switch (id) {
+    case PROP_RECTANGLE:
+        g_value_take_string(value, g_strdup_printf("%d,%d,%d,%d", self->rect.x,
+            self->rect.y, self->rect.width, self->rect.height));
+        break;
+    case PROP_PAGE_ID:
+        g_value_set_uint64(value, self->page_id);
+        break;
+    default:
         G_OBJECT_WARN_INVALID_PROPERTY_ID(object, id, pspec);
-        return;
+        break;
     }
-
-    g_value_take_string(value, g_strdup_printf("%d,%d,%d,%d", self->rect.x,
-        self->rect.y, self->rect.width, self->rect.height));
 }
 
 static void held_release(GstKodiVideoSink *self, guint32 id)
@@ -184,23 +200,47 @@ static gboolean receive_hello_reply(GstKodiVideoSink *self)
     return valid;
 }
 
+static gboolean hello_send(GstKodiVideoSink *self)
+{
+    struct kodi_web_video_hello hello = { KODI_WEB_VIDEO_HELLO, KODI_WEB_VIDEO_VERSION };
+    struct iovec iov[3];
+    struct msghdr msg;
+    guint32 length;
+    gboolean sent;
+    gsize size;
+    char *id;
+
+    id = self->page_id ? g_strdup_printf("%" G_GUINT64_FORMAT, self->page_id) : g_strdup("");
+    size = strlen(id);
+    length = (guint32)size;
+    memset(&msg, 0, sizeof(msg));
+    iov[0].iov_base = &hello;
+    iov[0].iov_len = sizeof(hello);
+    iov[1].iov_base = &length;
+    iov[1].iov_len = sizeof(length);
+    iov[2].iov_base = id;
+    iov[2].iov_len = size;
+    msg.msg_iov = iov;
+    msg.msg_iovlen = G_N_ELEMENTS(iov);
+
+    sent = sendmsg(self->fd, &msg, MSG_NOSIGNAL) == (gssize)(sizeof(hello) + sizeof(length) + size);
+    g_free(id);
+    return sent;
+}
+
 static gboolean connection_open(GstKodiVideoSink *self, const char *path)
 {
-    struct kodi_web_video_hello hello;
     struct sockaddr_un addr;
 
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strcpy(addr.sun_path, path);
-    hello.type = KODI_WEB_VIDEO_HELLO;
-    hello.version = KODI_WEB_VIDEO_VERSION;
 
     self->fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     self->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     return self->fd >= 0 && self->wake_fd >= 0 &&
         connect(self->fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
-        send(self->fd, &hello, sizeof(hello), MSG_NOSIGNAL) == sizeof(hello) &&
-        receive_hello_reply(self);
+        hello_send(self) && receive_hello_reply(self);
 }
 
 static void connection_close(GstKodiVideoSink *self)
@@ -594,6 +634,10 @@ static void gst_kodi_video_sink_class_init(GstKodiVideoSinkClass *klass)
     g_object_class_install_property(object_class, PROP_RECTANGLE,
         g_param_spec_string("rectangle", "Rectangle",
             "Where the video shows on the view, as x,y,width,height", NULL,
+            G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+    g_object_class_install_property(object_class, PROP_PAGE_ID,
+        g_param_spec_uint64("page-id", "Page identifier",
+            "The page the video belongs to, 0 for unknown", 0, G_MAXUINT64, 0,
             G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
     bsink_class->start = GST_DEBUG_FUNCPTR(gst_kodi_video_sink_start);
     bsink_class->stop = GST_DEBUG_FUNCPTR(gst_kodi_video_sink_stop);

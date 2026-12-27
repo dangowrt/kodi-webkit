@@ -8,7 +8,9 @@
  * starts with a uint32_t type; all fields are in host byte order, both ends
  * run on the same host.
  *
- *  sink -> Kodi  HELLO          version
+ *  sink -> Kodi  HELLO          version, followed by the view's video
+ *                               identifier as a uint32_t length and that many
+ *                               bytes
  *  Kodi -> sink  HELLO_REPLY    version, the DRM formats and modifiers Kodi
  *                               can show, none while it declines frames and
  *                               none while another sink holds the display
@@ -59,7 +61,7 @@
 #include <limits.h>
 #include <stdint.h>
 
-#define KODI_WEB_VIDEO_VERSION 1
+#define KODI_WEB_VIDEO_VERSION 2
 #define KODI_WEB_VIDEO_ENV "KODI_WEB_VIDEO_SOCKET"
 #define KODI_WEB_VIDEO_MAX_FORMATS 512
 #define KODI_WEB_VIDEO_MAX_PLANES 4
