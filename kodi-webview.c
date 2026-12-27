@@ -3618,6 +3618,12 @@ static void kw_enable_adaptive_streaming(void)
     g_setenv("WEBKIT_GST_ENABLE_DASH_SUPPORT", "1", FALSE);
 }
 
+/* /var/tmp in the sandbox is a tmpfs, so the download file sits in memory. */
+static void kw_disable_media_disk_cache(void)
+{
+    g_setenv("WPE_SHELL_DISABLE_MEDIA_DISK_CACHE", "1", FALSE);
+}
+
 static void kw_close_inherited_fds(void)
 {
     const char *env = g_getenv("WAYLAND_SOCKET");
@@ -3649,6 +3655,7 @@ int main(int argc, char *argv[])
     kw_offer_widevine();
     kw_preload_for_widevine();
     kw_enable_adaptive_streaming();
+    kw_disable_media_disk_cache();
 
     g_app = g_application_new("org.kodi.webview", G_APPLICATION_NON_UNIQUE);
     g_signal_connect(g_app, "activate", G_CALLBACK(activate), NULL);
