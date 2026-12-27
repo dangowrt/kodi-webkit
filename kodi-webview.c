@@ -80,6 +80,7 @@ static GApplication *g_app = NULL;
 static WPEDisplay *g_display = NULL;
 static struct wl_display *g_wl_display = NULL;
 static int g_channel = -1;
+static int g_wayland = -1;
 static gboolean g_start_failed = FALSE;
 static gboolean g_right_to_left = FALSE;
 static GHashTable *g_views = NULL;   /* Kodi's view number -> KWView* */
@@ -3709,19 +3710,19 @@ static int kw_inherited_fd(const char *name)
 
     if (!env || !g_ascii_string_to_signed(env, 10, KW_FIRST_INHERITED_FD, G_MAXINT - 1, &fd, NULL))
         return -1;
+    if (fcntl((int)fd, F_GETFD) < 0)
+        return -1;
     return (int)fd;
 }
 
 static gboolean kw_channel_inherit(void)
 {
     int fd = kw_inherited_fd("KODI_WEB_CHANNEL");
-    int flags;
 
-    if (fd < 0 || fd == kw_inherited_fd("WAYLAND_SOCKET"))
+    if (fd < 0 || fd == g_wayland)
         return FALSE;
-    flags = fcntl(fd, F_GETFD);
     /* the engine's child processes get no channel */
-    if (flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0)
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0)
         return FALSE;
     g_channel = fd;
     return TRUE;
@@ -3729,12 +3730,11 @@ static gboolean kw_channel_inherit(void)
 
 static void kw_close_inherited_fds(void)
 {
-    int wayland = kw_inherited_fd("WAYLAND_SOCKET");
-    int last = MAX(g_channel, wayland);
+    int last = MAX(g_channel, g_wayland);
     int fd;
 
     for (fd = KW_FIRST_INHERITED_FD; fd < last; fd++)
-        if (fd != g_channel && fd != wayland)
+        if (fd != g_channel && fd != g_wayland)
             close(fd);
     g_closefrom(last + 1);
 }
@@ -3744,6 +3744,11 @@ int main(int argc, char *argv[])
     (void)argc;
     (void)argv;
 
+    g_wayland = kw_inherited_fd("WAYLAND_SOCKET");
+    if (g_wayland < 0) {
+        g_printerr("kodi-webview: WAYLAND_SOCKET names no open descriptor\n");
+        return 1;
+    }
     if (!kw_channel_inherit()) {
         g_printerr("kodi-webview: KODI_WEB_CHANNEL names no open descriptor of its own\n");
         return 1;
