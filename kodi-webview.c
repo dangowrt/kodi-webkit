@@ -80,6 +80,7 @@ static GApplication *g_app = NULL;
 static WPEDisplay *g_display = NULL;
 static struct wl_display *g_wl_display = NULL;
 static int g_channel = -1;
+static gboolean g_start_failed = FALSE;
 static gboolean g_right_to_left = FALSE;
 static GHashTable *g_views = NULL;   /* Kodi's view number -> KWView* */
 static GHashTable *g_sessions = NULL;   /* profile id -> WebKitNetworkSession* */
@@ -3499,6 +3500,12 @@ static void on_network_changed(GNetworkMonitor *monitor, gboolean available, gpo
         view_retry(view);
 }
 
+static void start_fail(GApplication *application)
+{
+    g_start_failed = TRUE;
+    g_application_quit(application);
+}
+
 static void activate(GApplication *application, gpointer user_data)
 {
     WPEDisplayWayland *wayland;
@@ -3512,7 +3519,7 @@ static void activate(GApplication *application, gpointer user_data)
         g_printerr("kodi-webview: cannot connect to Wayland display: %s\n",
             error ? error->message : "unknown error");
         g_clear_error(&error);
-        g_application_quit(application);
+        start_fail(application);
         return;
     }
     g_display = WPE_DISPLAY(wayland);
@@ -3524,7 +3531,7 @@ static void activate(GApplication *application, gpointer user_data)
     g_wl_display = wpe_display_wayland_get_wl_display(wayland);
     if (!g_wl_display) {
         g_printerr("kodi-webview: WPE returned no wl_display\n");
-        g_application_quit(application);
+        start_fail(application);
         return;
     }
     g_views = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, view_free);
@@ -3538,7 +3545,7 @@ static void activate(GApplication *application, gpointer user_data)
 
     if (!kw_channel_bind(g_wl_display, g_channel, kw_operations, G_N_ELEMENTS(kw_operations))) {
         g_printerr("kodi-webview: compositor does not offer kodi_bridge_manager_v1\n");
-        g_application_quit(application);
+        start_fail(application);
         return;
     }
     abilities_find();
@@ -3769,5 +3776,5 @@ int main(int argc, char *argv[])
     if (g_clearing)
         g_hash_table_destroy(g_clearing);
     g_object_unref(g_app);
-    return status;
+    return g_start_failed ? 1 : status;
 }
