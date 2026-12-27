@@ -179,15 +179,21 @@ static gpointer receiver_run(gpointer data)
     return NULL;
 }
 
-static gboolean receive_hello_reply(GstKodiVideoSink *self)
+static int receive_hello_reply(GstKodiVideoSink *self)
 {
     struct kodi_web_video_hello_reply *reply = g_malloc(sizeof(*reply));
-    gboolean valid;
+    int error = EPROTO;
+    gssize len;
 
-    valid = recv(self->fd, reply, sizeof(*reply), 0) == sizeof(*reply) &&
-        reply->type == KODI_WEB_VIDEO_HELLO_REPLY &&
-        reply->version == KODI_WEB_VIDEO_VERSION;
-    if (valid) {
+    len = recv(self->fd, reply, sizeof(*reply), 0);
+    if (len < 0)
+        error = errno;
+    else if (!len)
+        error = ECONNRESET;
+    else if (len == sizeof(*reply) && reply->type == KODI_WEB_VIDEO_HELLO_REPLY &&
+        reply->version == KODI_WEB_VIDEO_VERSION)
+        error = 0;
+    if (!error) {
         self->format_count = MIN(reply->format_count, KODI_WEB_VIDEO_MAX_FORMATS);
         memcpy(self->formats, reply->formats, sizeof(self->formats));
         self->held_frames = reply->held_frames;
@@ -197,17 +203,18 @@ static gboolean receive_hello_reply(GstKodiVideoSink *self)
     }
 
     g_free(reply);
-    return valid;
+    return error;
 }
 
-static gboolean hello_send(GstKodiVideoSink *self)
+static int hello_send(GstKodiVideoSink *self)
 {
     struct kodi_web_video_hello hello = { KODI_WEB_VIDEO_HELLO, KODI_WEB_VIDEO_VERSION };
     struct iovec iov[3];
     struct msghdr msg;
     guint32 length;
-    gboolean sent;
+    int error = 0;
     gsize size;
+    gssize len;
     char *id;
 
     id = self->page_id ? g_strdup_printf("%" G_GUINT64_FORMAT, self->page_id) : g_strdup("");
@@ -223,24 +230,34 @@ static gboolean hello_send(GstKodiVideoSink *self)
     msg.msg_iov = iov;
     msg.msg_iovlen = G_N_ELEMENTS(iov);
 
-    sent = sendmsg(self->fd, &msg, MSG_NOSIGNAL) == (gssize)(sizeof(hello) + sizeof(length) + size);
+    len = sendmsg(self->fd, &msg, MSG_NOSIGNAL);
+    if (len < 0)
+        error = errno;
+    else if (len != (gssize)(sizeof(hello) + sizeof(length) + size))
+        error = EIO;
     g_free(id);
-    return sent;
+    return error;
 }
 
-static gboolean connection_open(GstKodiVideoSink *self, const char *path)
+static int connection_open(GstKodiVideoSink *self, const char *path)
 {
     struct sockaddr_un addr;
+    int error;
 
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strcpy(addr.sun_path, path);
 
     self->fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (self->fd < 0)
+        return errno;
     self->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    return self->fd >= 0 && self->wake_fd >= 0 &&
-        connect(self->fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
-        hello_send(self) && receive_hello_reply(self);
+    if (self->wake_fd < 0)
+        return errno;
+    if (connect(self->fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
+        return errno;
+    error = hello_send(self);
+    return error ? error : receive_hello_reply(self);
 }
 
 static void connection_close(GstKodiVideoSink *self)
@@ -271,6 +288,7 @@ static gboolean gst_kodi_video_sink_start(GstBaseSink *bsink)
     GstKodiVideoSink *self = GST_KODI_VIDEO_SINK(bsink);
     const char *path = g_getenv(KODI_WEB_VIDEO_ENV);
     struct sockaddr_un addr;
+    int error;
 
     if (!path || strlen(path) >= sizeof(addr.sun_path)) {
         GST_ELEMENT_ERROR(self, RESOURCE, NOT_FOUND, (NULL),
@@ -278,9 +296,10 @@ static gboolean gst_kodi_video_sink_start(GstBaseSink *bsink)
         return FALSE;
     }
 
-    if (!connection_open(self, path)) {
+    error = connection_open(self, path);
+    if (error) {
         GST_ELEMENT_ERROR(self, RESOURCE, OPEN_WRITE, (NULL),
-            ("cannot reach Kodi's video at %s: %s", path, g_strerror(errno)));
+            ("cannot reach Kodi's video at %s: %s", path, g_strerror(error)));
         connection_close(self);
         return FALSE;
     }
