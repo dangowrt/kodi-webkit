@@ -2540,8 +2540,6 @@ static void view_web_view_create(KWView *v)
         "display", g_display,
         NULL));
     g_object_unref(policies);
-    if (g_video_plane)
-        webkit_web_view_set_background_color(v->web_view, &g_transparent);
 }
 
 static struct wl_surface *view_surface(KWView *v)
