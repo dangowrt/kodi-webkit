@@ -9,7 +9,6 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include <gio/gio.h>
 #include <glib-unix.h>
 
 #include "channel.h"
@@ -435,8 +434,7 @@ static void registry_global_remove(void *data, struct wl_registry *registry, uin
     (void)registry;
     if (!g_bridge || name != g_bridge_name)
         return;
-    g_warning("kodi_bridge_manager_v1 global removed by compositor");
-    g_application_quit(g_application_get_default());
+    channel_end("Kodi removed kodi_bridge_manager_v1");
 }
 
 static const struct wl_registry_listener registry_listener = {
