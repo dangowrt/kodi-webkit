@@ -28,14 +28,62 @@ make -C kodi-webkit
 make -C kodi-webkit install
 ```
 
-It needs WPE WebKit 2.x (`wpe-webkit-2.0`), `wayland-client`,
-`wayland-scanner` and GStreamer with its audio, video and allocators
-libraries. Page video on Kodi's video plane, a Widevine CDM from Kodi and
-the uplink need the WPE WebKit changes that section 3 of Kodi's Linux
-notes (`docs/web-views/README.Linux.md`) names. `make install` puts
-`kodi-webview` in `BINDIR`, `kodi-webview-filter` in `LIBEXECDIR`, the
-GStreamer sinks `kodiaudiosink` and `kodivideosink` in `GSTPLUGINDIR` and
-the user scripts in `SCRIPTDIR`.
+Building needs a C compiler, `make`, `pkg-config` and `wayland-scanner`,
+and the development files of:
+
+- WPE WebKit 2.x (`wpe-webkit-2.0`), built with the WPE Platform API for
+  Wayland (`-DENABLE_WPE_PLATFORM=ON -DENABLE_WPE_PLATFORM_WAYLAND=ON`) and
+  with video;
+- `wayland-client`;
+- GStreamer 1.x: `gstreamer-1.0`, `gstreamer-audio-1.0`,
+  `gstreamer-video-1.0` and `gstreamer-allocators-1.0`.
+
+`make install` installs `kodi-webview` as Kodi's web engine add-on
+`webengine.wpewebkit`: its `addon.xml` in
+`KODI_DATADIR/addons/webengine.wpewebkit/` (`KODI_DATADIR` defaults to
+`PREFIX/share/kodi`) and `kodi-webview` itself in
+`KODI_LIBDIR/addons/webengine.wpewebkit/` (`KODI_LIBDIR` defaults to
+`LIBDIR/kodi`), where Kodi finds a binary add-on. It puts
+`kodi-webview-filter` in `LIBEXECDIR`, the GStreamer sinks `kodiaudiosink`
+and `kodivideosink` in `GSTPLUGINDIR` and the user scripts in `SCRIPTDIR`.
+Kodi offers to enable the add-on at its first start after the install; it
+can also be enabled under Add-ons. The setting "Web engine" chooses it
+where several engines are enabled.
+
+At run time WPE WebKit's sandbox and network need bubblewrap,
+xdg-dbus-proxy and a GIO TLS module (glib-networking), and page media needs
+GStreamer's base plugins, gst-libav and the decoders of the platform, such
+as `v4l2codecs`. The list OpenWrt's package depends on is in section 3 of
+Kodi's Linux notes
+(<https://github.com/dangowrt/xbmc/blob/kodi-web-views/docs/web-views/README.Linux.md>).
+
+## WPE WebKit, released or patched
+
+`kodi-webview` runs on WPE WebKit as released and on WPE WebKit with the
+patches of the wpewebkit package of OpenWrt's video feed
+(<https://github.com/openwrt/video>, `libs/wpewebkit`). The `kodi-web-views`
+branch of <https://github.com/dangowrt/WebKit> is release 2.54.3 with one
+commit for each of those patches; section 2 of Kodi's Linux notes gives the
+CMake options the package uses. One build of `kodi-webview` runs on either:
+it looks for the engine's patched features at run time and goes on without
+those it does not find. With WPE WebKit as released:
+
+- the engine draws a page's video itself with GL, inside the page, and none
+  goes to Kodi's video plane, which costs performance;
+- the engine has no Widevine CDM from Kodi (the external CDM backend,
+  `-DENABLE_EXTERNAL_CDM=ON`);
+- HTTP resources are cached on disk also where `KODI_WEBVIEW_DISK_CACHE=0`
+  asks for memory only;
+- `kodi-webview-filter` compiles filter lists without progress reports;
+- the fixes of the patch set are missing, among them those for
+  text-input-v3, the remote's OK, Select and digit keys, the HbbTV XHTML
+  type, YUV colour and range, looping and live media, and RISC-V,
+  PowerPC, x87 and musl builds.
+
+The GStreamer sinks work with either engine. Without `kodiaudiosink`, or
+where Kodi offers no audio socket, GStreamer plays a page's audio on the
+system's audio device; without `kodivideosink`, or where Kodi offers no
+video socket, the engine draws the video with GL.
 
 Where the Widevine CDM only loads with a library preloaded, as on musl with
 gcompat's `libgcompat-ifunc.so.0`, name it in `WIDEVINE_PRELOAD` when building:
