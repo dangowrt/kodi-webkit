@@ -2164,12 +2164,16 @@ static void view_owned_scheme_add(KWView *v, JSCValue *entry, GPtrArray *bodies)
 
 static void view_setup_apply(KWView *v, JSCValue *setup, GPtrArray *bodies)
 {
+    gboolean encrypted_media;
     gboolean transparent;
     char *user_agent;
 
     kw_value_boolean(setup, "transparent", &transparent);
     if (transparent)
         webkit_web_view_set_background_color(v->web_view, &g_transparent);
+    if (!kw_value_boolean(setup, "encryptedMedia", &encrypted_media))
+        encrypted_media = TRUE;
+    webkit_settings_set_enable_encrypted_media(v->settings, encrypted_media);
 
     kw_value_string(setup, "userAgent", &user_agent);
     view_user_agent_set(v, user_agent);
