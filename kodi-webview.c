@@ -3277,6 +3277,7 @@ static void abilities_report(gboolean encrypted_media, gboolean cdm_from_kodi)
     kw_channel_set_boolean(body, "uplink", uplink);
     kw_channel_set_boolean(body, "audioToKodi", g_audio_to_kodi);
     kw_channel_set_boolean(body, "videoToKodi", g_video_plane);
+    kw_channel_set_boolean(body, "contentRules", TRUE);
     kw_channel_event("engine.abilities", body, NULL);
     g_object_unref(body);
     g_message("engine: %s, encrypted media %s, Widevine CDM from Kodi %s, uplinks %s, "
