@@ -35,6 +35,8 @@ and the development files of:
   Wayland (`-DENABLE_WPE_PLATFORM=ON -DENABLE_WPE_PLATFORM_WAYLAND=ON`) and
   with video;
 - `wayland-client`;
+- libxkbcommon 1.13.0 or newer, whose headers WPE WebKit's include, and
+  the kernel's `linux/input-event-codes.h`;
 - GStreamer 1.x: `gstreamer-1.0`, `gstreamer-audio-1.0`,
   `gstreamer-video-1.0` and `gstreamer-allocators-1.0`.
 

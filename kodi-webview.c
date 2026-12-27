@@ -25,6 +25,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/input-event-codes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -66,6 +67,7 @@
 #define KW_SWIPE_TRAVEL_MM 12.7
 /* Kodi's own swipe tolerance, SWIPE_MAX_VARIANCE_ANGLE: tan(20 degrees) */
 #define KW_SWIPE_MAX_SLOPE 0.36397023
+#define KW_XKB_EVDEV_OFFSET 8
 
 /* ------------------------------------------------------------------ */
 /* Globals                                                             */
@@ -1822,6 +1824,26 @@ static void swipe_end(KWView *v, WPEEvent *event)
     }
 }
 
+/* the stock keymap gives KEY_PLAYPAUSE the keysym of KEY_PLAY */
+static gboolean key_play_pause_rewrite(WPEView *view, WPEEvent *event)
+{
+    guint keycode = wpe_event_keyboard_get_keycode(event);
+    WPEEvent *replacement;
+
+    if (keycode != KEY_PLAYPAUSE + KW_XKB_EVDEV_OFFSET ||
+        wpe_event_keyboard_get_keyval(event) != WPE_KEY_AudioPlay)
+        return FALSE;
+
+    replacement = wpe_event_keyboard_new(wpe_event_get_event_type(event), view,
+                                         wpe_event_get_input_source(event),
+                                         wpe_event_get_time(event),
+                                         wpe_event_get_modifiers(event), keycode,
+                                         XKB_KEY_XF86MediaPlayPause);
+    wpe_view_event(view, replacement);
+    wpe_event_unref(replacement);
+    return TRUE;
+}
+
 /* runs before WebKit's own handler, so the page never sees a touch it returns TRUE for */
 static gboolean on_view_event(WPEView *view, WPEEvent *event, gpointer user_data)
 {
@@ -1849,6 +1871,9 @@ static gboolean on_view_event(WPEView *view, WPEEvent *event, gpointer user_data
         if (type == WPE_EVENT_TOUCH_UP)
             swipe_end(v, event);
         return TRUE;
+    case WPE_EVENT_KEYBOARD_KEY_DOWN:
+    case WPE_EVENT_KEYBOARD_KEY_UP:
+        return key_play_pause_rewrite(view, event);
     default:
         return FALSE;
     }
