@@ -1,31 +1,64 @@
 # kodi-webkit
 
 `kodi-webview`, a WPE WebKit client for Kodi's web views, such as HbbTV
-applications and web apps. Kodi starts it with two connections and
-names their descriptors in `WAYLAND_SOCKET` and `KODI_WEB_CHANNEL`. On the
-first it is a Wayland client, and Kodi's `kodi_bridge_v1` protocol
-(`protocol/`, MIT, from Kodi) binds each view to its surface. On the second
-Kodi drives its pages over the web channel, one frame per message
-(`channel.h`). The messages of the channel are those of Kodi's
-`xbmc/web/WebChannel.h`, and these besides:
+applications and web apps. It implements the engine side of Kodi's
+engine contract, which Kodi's web view design document describes; this
+file lists what the client does on each part of it.
 
-- Kodi to the client: `navigation.back`, `navigation.forward`,
-  `navigation.reload` and `navigation.stop` (`view`); `profile.clear`
-  (`profile`) and `engine.layoutDirection` (`rightToLeft`).
-- The client to Kodi: `navigation.url` (`view`, `url`), `navigation.title`
-  (`view`, `title`), `navigation.progress` (`view`, `percent`),
-  `navigation.state` (`view`, `canGoBack`, `canGoForward`), `navigation.error`
-  (`view`, `code`, `message`), `view.favicon` (`view`, `width`, `height`,
-  `stride`, `pixels`, premultiplied ARGB8888), `view.exit` (`view`),
-  `media.state` (`view`, `video`, `audio`, `paused`), `filter.progress`
-  (`name`, `stage`, `done`, `total`) and `profile.cleared` (`profile`).
+## The engine contract, from the client's side
+
+- **Start.** Kodi starts `kodi-webview` without arguments, with two
+  connections, and names their descriptors in `WAYLAND_SOCKET` and
+  `KODI_WEB_CHANNEL`. The client refuses to start where either names no
+  open descriptor, and closes every other descriptor it inherits. The
+  data, configuration, state and cache directories come as the XDG base
+  directories, the audio and video sockets as `KODI_WEB_AUDIO_SOCKET` and
+  `KODI_WEB_VIDEO_SOCKET`, Kodi's Widevine CDM as `KODI_WEB_CDM_DIR`.
+- **Wayland.** On the first connection it is a Wayland client of Kodi's
+  compositor; Kodi's `kodi_bridge_v1` protocol (`protocol/`, MIT, from
+  Kodi) binds each view to its surface (`create_view`).
+- **Channel.** On the second connection Kodi drives the views over the
+  web channel (`channel.h`). Each message is one frame of unsigned 32-bit
+  little-endian integers and bytes: the envelope's length, the number of
+  bodies, each body's length, the JSON envelope, then the bodies. The
+  client grows its buffer only as bytes arrive, and ends the connection
+  on a frame it cannot take.
+- **Ready.** The client reports its abilities (`engine.abilities`), then
+  `engine.ready`; Kodi sends nothing before that.
+- **Views.** For `view.open` the client binds a surface with
+  `create_view`, reports `view.created` and the view's video identifier
+  (`view.video`), and applies the view's setup before the first load,
+  among it whether the view is offered encrypted media (`encryptedMedia`,
+  absent taken as true). It reports `view.closed` once the binding is
+  destroyed.
+- **Messages.** The messages of the channel are those of Kodi's
+  `xbmc/web/WebChannel.h`, and these besides:
+
+  - Kodi to the client: `navigation.back`, `navigation.forward`,
+    `navigation.reload` and `navigation.stop` (`view`); `profile.clear`
+    (`profile`) and `engine.layoutDirection` (`rightToLeft`).
+  - The client to Kodi: `navigation.url` (`view`, `url`),
+    `navigation.title` (`view`, `title`), `navigation.progress` (`view`,
+    `percent`), `navigation.state` (`view`, `canGoBack`, `canGoForward`),
+    `navigation.error` (`view`, `code`, `message`), `view.favicon`
+    (`view`, `width`, `height`, `stride`, `pixels`, premultiplied
+    ARGB8888), `view.exit` (`view`), `view.video` (`view`, `videoId`),
+    `media.state` (`view`, `video`, `audio`, `paused`), `filter.progress`
+    (`name`, `stage`, `done`, `total`) and `profile.cleared` (`profile`).
+- **Sockets.** `kodiaudiosink` plays a page's audio through Kodi's
+  audio socket (`kodi-web-audio`), `kodivideosink` hands its decoded
+  frames to Kodi's video socket (`kodi-web-video`, version 2), whose
+  HELLO names the page's video identifier, WebKit's page identifier in
+  decimal. The headers are in `protocol/`, from Kodi.
+- **Stop.** The program exits with status 0 when Kodi stops it
+  (`SIGTERM`) and with a failure status when it cannot start or loses
+  Kodi: a connection that ends, or the bridge removed. Kodi logs the
+  status and acts the same for every value.
 
 The views of a storage profile share its network session; a view that
 names no profile gets `default`, which keeps nothing across runs.
 
-The program exits with status 0 when Kodi stops it (`SIGTERM`) and with a
-failure status when it cannot start or loses Kodi. Kodi logs the status
-and acts the same for every value.
+## Building and installing
 
 Build and install it from the `kodi-web-views` branch:
 
