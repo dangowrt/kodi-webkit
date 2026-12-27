@@ -4,23 +4,25 @@
  *
  * kodi-webview: engine-side WPEWebKit client for Kodi's web views.
  *
- * Speaks Kodi's web channel over the kodi_bridge_v1 Wayland protocol
- * (protocol/kodi-bridge-v1.xml, channel.h). Built on the WPE GLib API with
- * the WPEPlatform Wayland backend.
+ * Speaks Kodi's web channel (channel.h) and binds its views to their
+ * surfaces with the kodi_bridge_v1 Wayland protocol
+ * (protocol/kodi-bridge-v1.xml). Built on the WPE GLib API with the
+ * WPEPlatform Wayland backend.
  *
- * Runtime model: Kodi spawns this binary with NO arguments and an
- * inherited WAYLAND_SOCKET. The browser is the Wayland client. Kodi names
- * every view by a number of its own; a view's surface is bound to that
- * number with create_view, and everything else, Kodi's commands as well as
- * what the views report, travels as messages of the channel (kw_operations
- * below, and the kw_channel_event() calls).
+ * Runtime model: Kodi spawns this binary with NO arguments and two
+ * inherited connections, and names their descriptors in WAYLAND_SOCKET,
+ * the Wayland connection, and KODI_WEB_CHANNEL, the channel. The browser
+ * is the Wayland client. Kodi names every view by a number of its own; a
+ * view's surface is bound to that number with create_view, and everything
+ * else, Kodi's commands as well as what the views report, travels as
+ * messages of the channel (kw_operations below, and the
+ * kw_channel_event() calls).
  *
  * Wayland integration: WPE owns the wl_display. We fetch it with
  * wpe_display_wayland_get_wl_display(), create our OWN wl_registry on it to
  * find and bind kodi_bridge_manager_v1, and do our own roundtrip. We never
  * touch WPE's own registry. The manager/view proxies live on WPE's default
- * event queue and are dispatched by WPE's existing GLib main-loop
- * integration; we flush explicitly after sending requests.
+ * event queue; the display is flushed before every message of the channel.
  */
 
 #include <errno.h>
@@ -68,6 +70,7 @@
 /* Kodi's own swipe tolerance, SWIPE_MAX_VARIANCE_ANGLE: tan(20 degrees) */
 #define KW_SWIPE_MAX_SLOPE 0.36397023
 #define KW_XKB_EVDEV_OFFSET 8
+#define KW_FIRST_INHERITED_FD (STDERR_FILENO + 1)
 
 /* ------------------------------------------------------------------ */
 /* Globals                                                             */
@@ -76,6 +79,7 @@
 static GApplication *g_app = NULL;
 static WPEDisplay *g_display = NULL;
 static struct wl_display *g_wl_display = NULL;
+static int g_channel = -1;
 static gboolean g_right_to_left = FALSE;
 static GHashTable *g_views = NULL;   /* Kodi's view number -> KWView* */
 static GHashTable *g_sessions = NULL;   /* profile id -> WebKitNetworkSession* */
@@ -3506,7 +3510,7 @@ static void activate(GApplication *application, gpointer user_data)
     kw_choose_disk_cache();
     filter_store_open();
 
-    if (!kw_channel_bind(g_wl_display, kw_operations, G_N_ELEMENTS(kw_operations))) {
+    if (!kw_channel_bind(g_wl_display, g_channel, kw_operations, G_N_ELEMENTS(kw_operations))) {
         g_printerr("kodi-webview: compositor does not offer kodi_bridge_manager_v1\n");
         g_application_quit(application);
         return;
@@ -3665,20 +3669,41 @@ static void kw_disable_media_disk_cache(void)
     g_setenv("WPE_SHELL_DISABLE_MEDIA_DISK_CACHE", "1", FALSE);
 }
 
+static int kw_inherited_fd(const char *name)
+{
+    const char *env = g_getenv(name);
+    gint64 fd;
+
+    if (!env || !g_ascii_string_to_signed(env, 10, KW_FIRST_INHERITED_FD, G_MAXINT - 1, &fd, NULL))
+        return -1;
+    return (int)fd;
+}
+
+static gboolean kw_channel_inherit(void)
+{
+    int fd = kw_inherited_fd("KODI_WEB_CHANNEL");
+    int flags;
+
+    if (fd < 0 || fd == kw_inherited_fd("WAYLAND_SOCKET"))
+        return FALSE;
+    flags = fcntl(fd, F_GETFD);
+    /* the engine's child processes get no channel */
+    if (flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0)
+        return FALSE;
+    g_channel = fd;
+    return TRUE;
+}
+
 static void kw_close_inherited_fds(void)
 {
-    const char *env = g_getenv("WAYLAND_SOCKET");
-    gint64 keep;
+    int wayland = kw_inherited_fd("WAYLAND_SOCKET");
+    int last = MAX(g_channel, wayland);
     int fd;
 
-    if (!env || !g_ascii_string_to_signed(env, 10, 3, G_MAXINT - 1, &keep, NULL)) {
-        g_closefrom(3);
-        return;
-    }
-
-    for (fd = 3; fd < keep; fd++)
-        close(fd);
-    g_closefrom(keep + 1);
+    for (fd = KW_FIRST_INHERITED_FD; fd < last; fd++)
+        if (fd != g_channel && fd != wayland)
+            close(fd);
+    g_closefrom(last + 1);
 }
 
 int main(int argc, char *argv[])
@@ -3686,6 +3711,10 @@ int main(int argc, char *argv[])
     (void)argc;
     (void)argv;
 
+    if (!kw_channel_inherit()) {
+        g_printerr("kodi-webview: KODI_WEB_CHANNEL names no open descriptor of its own\n");
+        return 1;
+    }
     kw_close_inherited_fds();
 
     /* Decoder-rank policy must be in place before the engine's media

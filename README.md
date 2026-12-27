@@ -1,10 +1,13 @@
 # kodi-webkit
 
 `kodi-webview`, a WPE WebKit client for Kodi's web views, such as HbbTV
-applications and web apps. Kodi starts it as a Wayland client and drives
-its pages over the web channel that Kodi's `kodi_bridge_v1` protocol
-carries (`protocol/`, MIT, from Kodi). The messages of the channel are
-those of Kodi's `xbmc/web/WebChannel.h`, and these besides:
+applications and web apps. Kodi starts it with two connections and
+names their descriptors in `WAYLAND_SOCKET` and `KODI_WEB_CHANNEL`. On the
+first it is a Wayland client, and Kodi's `kodi_bridge_v1` protocol
+(`protocol/`, MIT, from Kodi) binds each view to its surface. On the second
+Kodi drives its pages over the web channel, one frame per message
+(`channel.h`). The messages of the channel are those of Kodi's
+`xbmc/web/WebChannel.h`, and these besides:
 
 - Kodi to the client: `navigation.back`, `navigation.forward`,
   `navigation.reload` and `navigation.stop` (`view`); `profile.clear`

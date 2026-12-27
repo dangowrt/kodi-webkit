@@ -2,11 +2,13 @@
 /*
  * Copyright (C) 2026 Daniel Golle <daniel@makrotopia.org>
  *
- * Kodi's web channel over kodi_bridge_v1. Every message is an envelope
+ * Kodi's web channel, a stream of frames. Every message is an envelope
  * {"v":1,"k":kind,"id":n,"op":"<group>.<operation>","b":{...}} with the
- * bodies that travel next to it, each a sealed memfd; "b" names a body by
- * its index. Kind "req" is answered by one "rep" of the same "op" and "id",
- * "ev" by none. The operations Kodi knows are listed in Kodi's
+ * bodies that travel next to it; "b" names a body by its index. Its frame
+ * is the envelope's length, the number of bodies and each body's length,
+ * all unsigned 32-bit little endian, then the envelope and the bodies.
+ * Kind "req" is answered by one "rep" of the same "op" and "id", "ev" by
+ * none. The operations Kodi knows are listed in Kodi's
  * xbmc/web/WebChannel.h; Kodi ignores events of the engine it does not know.
  */
 
@@ -35,8 +37,8 @@ typedef struct {
     KWHandler handler;
 } KWOperation;
 
-/* binds kodi_bridge_manager_v1 on the display; FALSE if Kodi offers none */
-gboolean kw_channel_bind(struct wl_display *display, const KWOperation *ops, gsize n_ops);
+/* reads the channel from fd; FALSE if Kodi offers no kodi_bridge_manager_v1 on the display */
+gboolean kw_channel_bind(struct wl_display *display, int fd, const KWOperation *ops, gsize n_ops);
 void kw_channel_ready(void);
 struct kodi_bridge_view_v1 *kw_channel_create_view(guint view, struct wl_surface *surface);
 
@@ -52,7 +54,7 @@ void kw_channel_set_body(JSCValue *object, const char *key, GPtrArray **bodies, 
 void kw_channel_event(const char *op, JSCValue *body, GPtrArray *bodies);
 guint64 kw_channel_request(const char *op, JSCValue *body, GPtrArray *bodies);
 
-/* a member that is missing or of another type is FALSE or NULL */
+/* FALSE or NULL for a member missing or of another type; a body not carried ends the channel */
 gboolean kw_value_string(JSCValue *object, const char *key, char **out);
 gboolean kw_value_uint(JSCValue *object, const char *key, guint64 max, guint64 *out);
 gboolean kw_value_boolean(JSCValue *object, const char *key, gboolean *out);

@@ -3,20 +3,25 @@
  * Copyright (C) 2026 Daniel Golle <daniel@makrotopia.org>
  */
 
-#define _GNU_SOURCE
-
 #include <errno.h>
-#include <fcntl.h>
+#include <stdio.h>
 #include <string.h>
-#include <sys/mman.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <gio/gio.h>
+#include <glib-unix.h>
 
 #include "channel.h"
 #include "kodi-bridge-v1-client-protocol.h"
 
 #define KW_CHANNEL_VERSION 1
+
+enum {
+    KW_FRAME_ENVELOPE_LENGTH,
+    KW_FRAME_BODY_COUNT,
+    KW_FRAME_FIXED
+};
 
 static JSCContext *g_context = NULL;
 static struct wl_display *g_wl_display = NULL;
@@ -24,84 +29,112 @@ static struct kodi_bridge_manager_v1 *g_bridge = NULL;
 static uint32_t g_bridge_name = 0;
 static const KWOperation *g_ops = NULL;
 static gsize g_n_ops = 0;
-static GPtrArray *g_incoming = NULL;
-static gboolean g_incoming_failed = FALSE;
 static guint64 g_last_request = 0;
+static int g_channel = -1;
 
-typedef struct {
-    GBytes *envelope;
-    GPtrArray *bodies;
-    gboolean failed;
-} KWMessage;
-
-/* WebKit dispatches the shared display inside calls a handler makes, such as a roundtrip when it
- * creates a view; a message arriving there waits for the handler of the one before to return. */
-static GQueue g_messages = G_QUEUE_INIT;
-static gboolean g_handling = FALSE;
-
-/* bodies are read with pread() from offset 0, wherever the sender left the file offset */
-static GBytes *body_read(int fd, uint32_t size)
+G_GNUC_NORETURN static void channel_end(const char *reason)
 {
+    g_warning("channel: %s", reason);
+    close(g_channel);
+    _exit(1);
+}
+
+static gboolean stream_read(void *data, gsize size)
+{
+    guint8 *p = data;
     gsize got = 0;
-    char *data;
     ssize_t n;
 
-    data = g_malloc(size ? size : 1);
     while (got < size) {
-        n = pread(fd, data + got, size - got, (off_t)got);
+        n = read(g_channel, p + got, size - got);
         if (n < 0 && errno == EINTR)
             continue;
-        if (n <= 0) {
-            g_free(data);
+        if (n <= 0)
+            return FALSE;
+        got += (gsize)n;
+    }
+    return TRUE;
+}
+
+static gboolean stream_write(const void *data, gsize size)
+{
+    const guint8 *p = data;
+    gsize done = 0;
+    ssize_t n;
+
+    while (done < size) {
+        n = send(g_channel, p + done, size - done, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return FALSE;
+        done += (gsize)n;
+    }
+    return TRUE;
+}
+
+static gsize buffer_grown(gsize allocated, gsize size)
+{
+    if (!allocated)
+        return MIN(size, (gsize)BUFSIZ);
+    return size - allocated < allocated ? size : allocated * 2;
+}
+
+/* a length claims no memory before its bytes arrive */
+static GBytes *stream_bytes(gsize size)
+{
+    gsize allocated = 0;
+    guint8 *data = NULL;
+    guint8 *grown;
+    gsize got = 0;
+
+    while (got < size) {
+        allocated = buffer_grown(allocated, size);
+        grown = g_try_realloc(data, allocated);
+        if (!grown || !stream_read(grown + got, allocated - got)) {
+            g_free(grown ? grown : data);
             return NULL;
         }
-        got += (gsize)n;
+        data = grown;
+        got = allocated;
     }
     return g_bytes_new_take(data, size);
 }
 
-static int body_write(const void *data, gsize size)
+static gboolean frame_header(guint32 *header, gsize envelope, GPtrArray *bodies)
 {
-    const char *p = data;
-    gsize done = 0;
-    ssize_t n;
-    int fd;
+    guint n_bodies = bodies ? bodies->len : 0;
+    gsize size;
+    guint i;
 
-    fd = memfd_create("kodi-bridge", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-    if (fd < 0)
-        return -1;
-    while (done < size) {
-        n = write(fd, p + done, size - done);
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n <= 0) {
-            close(fd);
-            return -1;
-        }
-        done += (gsize)n;
+    if (envelope > G_MAXUINT32)
+        return FALSE;
+    header[KW_FRAME_ENVELOPE_LENGTH] = GUINT32_TO_LE((guint32)envelope);
+    header[KW_FRAME_BODY_COUNT] = GUINT32_TO_LE(n_bodies);
+    for (i = 0; i < n_bodies; i++) {
+        size = g_bytes_get_size(bodies->pdata[i]);
+        if (size > G_MAXUINT32)
+            return FALSE;
+        header[KW_FRAME_FIXED + i] = GUINT32_TO_LE((guint32)size);
     }
-    if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL)) {
-        close(fd);
-        return -1;
-    }
-    return fd;
+    return TRUE;
 }
 
-static gboolean body_send(const void *data, gsize size, gboolean envelope)
+static gboolean frame_write(const guint32 *header, const char *envelope, GPtrArray *bodies)
 {
-    int fd;
+    guint n_bodies = bodies ? bodies->len : 0;
+    const void *data;
+    gsize size;
+    guint i;
 
-    if (size > G_MAXUINT32)
+    if (!stream_write(header, (KW_FRAME_FIXED + n_bodies) * sizeof(*header)) ||
+        !stream_write(envelope, strlen(envelope)))
         return FALSE;
-    fd = body_write(data, size);
-    if (fd < 0)
-        return FALSE;
-    /* libwayland duplicates the descriptor into the message */
-    if (envelope)
-        kodi_bridge_manager_v1_message(g_bridge, fd, (uint32_t)size);
-    else
-        kodi_bridge_manager_v1_body(g_bridge, fd, (uint32_t)size);
-    close(fd);
+    for (i = 0; i < n_bodies; i++) {
+        data = g_bytes_get_data(bodies->pdata[i], &size);
+        if (!stream_write(data, size))
+            return FALSE;
+    }
     return TRUE;
 }
 
@@ -109,12 +142,10 @@ static void channel_send(const char *kind, guint64 id, const char *op, JSCValue 
     GPtrArray *bodies)
 {
     JSCValue *envelope;
-    const void *data;
-    gsize size;
+    guint32 *header;
     char *json;
-    guint i;
 
-    if (!g_bridge)
+    if (g_channel < 0)
         return;
 
     envelope = kw_channel_object();
@@ -130,18 +161,19 @@ static void channel_send(const char *kind, guint64 id, const char *op, JSCValue 
         return;
     }
 
-    for (i = 0; bodies && i < bodies->len; i++) {
-        data = g_bytes_get_data(bodies->pdata[i], &size);
-        if (!body_send(data, size, FALSE)) {
-            g_warning("channel: cannot pass a body of %s %s: %s", kind, op, g_strerror(errno));
-            g_free(json);
-            return;
-        }
+    header = g_new(guint32, KW_FRAME_FIXED + (bodies ? bodies->len : 0));
+    if (!frame_header(header, strlen(json), bodies)) {
+        g_warning("channel: %s %s is larger than a frame holds", kind, op);
+        g_free(header);
+        g_free(json);
+        return;
     }
-    if (!body_send(json, strlen(json), TRUE))
-        g_warning("channel: cannot pass %s %s: %s", kind, op, g_strerror(errno));
-    g_free(json);
+    /* create_view reaches Kodi before the view.created that follows it */
     wl_display_flush(g_wl_display);
+    if (!frame_write(header, json, bodies))
+        channel_end("cannot write a message to Kodi");
+    g_free(header);
+    g_free(json);
 }
 
 void kw_channel_event(const char *op, JSCValue *body, GPtrArray *bodies)
@@ -264,8 +296,10 @@ GBytes *kw_value_body(JSCValue *object, const char *key, GPtrArray *bodies)
 {
     guint64 index;
 
-    if (!kw_value_uint(object, key, G_MAXUINT, &index) || !bodies || index >= bodies->len)
+    if (!kw_value_uint(object, key, KW_JSON_INTEGER_MAX, &index))
         return NULL;
+    if (!bodies || index >= bodies->len)
+        channel_end("Kodi named a body that its message does not carry");
     return bodies->pdata[index];
 }
 
@@ -297,100 +331,92 @@ static void envelope_dispatch(JSCValue *envelope, GPtrArray *bodies)
     guint64 id;
     char *op;
 
-    if (!kw_value_uint(envelope, "v", G_MAXUINT, &version) || version != KW_CHANNEL_VERSION) {
-        g_warning("channel: Kodi speaks another version of the channel");
-        return;
-    }
+    if (!kw_value_uint(envelope, "v", G_MAXUINT, &version) || version != KW_CHANNEL_VERSION)
+        channel_end("Kodi speaks another version of the channel");
     kw_value_string(envelope, "k", &kind);
     kw_value_string(envelope, "op", &op);
     body = kw_value_member(envelope, "b");
     if (!kind || !op || !kw_value_uint(envelope, "id", KW_JSON_INTEGER_MAX, &id) || !body ||
-        !jsc_value_is_object(body)) {
-        g_warning("channel: Kodi sent an invalid envelope");
-    } else if (!(operation = operation_find(kind, op))) {
-        g_message("channel: ignoring %s %s", kind, op);
-    } else {
+        !jsc_value_is_object(body))
+        channel_end("Kodi sent an invalid envelope");
+    operation = operation_find(kind, op);
+    if (operation)
         operation->handler(id, body, bodies);
-    }
-    g_clear_object(&body);
+    else
+        g_message("channel: ignoring %s %s", kind, op);
+    g_object_unref(body);
     g_free(kind);
     g_free(op);
 }
 
-static void bridge_body(void *data, struct kodi_bridge_manager_v1 *manager, int32_t fd,
-    uint32_t size)
-{
-    GBytes *body;
-
-    (void)data;
-    (void)manager;
-    body = body_read(fd, size);
-    close(fd);
-    if (!body) {
-        g_incoming_failed = TRUE;
-        return;
-    }
-    g_ptr_array_add(g_incoming, body);
-}
-
-static void message_free(KWMessage *message)
-{
-    g_clear_pointer(&message->envelope, g_bytes_unref);
-    g_ptr_array_unref(message->bodies);
-    g_free(message);
-}
-
-static void message_handle(KWMessage *message)
+static void message_handle(GBytes *message, GPtrArray *bodies)
 {
     JSCValue *envelope;
     char *json;
 
-    if (!message->envelope || message->failed) {
-        g_warning("channel: cannot read a message of Kodi");
-        return;
-    }
-
-    json = kw_body_text(message->envelope);
+    json = kw_body_text(message);
     envelope = jsc_value_new_from_json(g_context, json);
     g_free(json);
-    if (envelope && jsc_value_is_object(envelope))
-        envelope_dispatch(envelope, message->bodies);
-    else
-        g_warning("channel: Kodi sent a message that is no JSON object");
+    if (!envelope || !jsc_value_is_object(envelope))
+        channel_end("Kodi sent a message that is no JSON object");
+    envelope_dispatch(envelope, bodies);
     jsc_context_clear_exception(g_context);
-    g_clear_object(&envelope);
+    g_object_unref(envelope);
 }
 
-static void bridge_message(void *data, struct kodi_bridge_manager_v1 *manager, int32_t fd,
-    uint32_t size)
+static gboolean frame_bodies_read(GBytes *lengths, guint32 count, GPtrArray *bodies)
 {
-    KWMessage *message;
+    const guint32 *length = g_bytes_get_data(lengths, NULL);
+    GBytes *body;
+    guint32 i;
 
-    (void)data;
-    (void)manager;
-    message = g_new0(KWMessage, 1);
-    message->envelope = body_read(fd, size);
-    close(fd);
-    message->bodies = g_steal_pointer(&g_incoming);
-    message->failed = g_incoming_failed;
-    g_incoming = g_ptr_array_new_with_free_func((GDestroyNotify)g_bytes_unref);
-    g_incoming_failed = FALSE;
-    g_queue_push_tail(&g_messages, message);
-    if (g_handling)
-        return;
-
-    g_handling = TRUE;
-    while ((message = g_queue_pop_head(&g_messages))) {
-        message_handle(message);
-        message_free(message);
+    for (i = 0; i < count; i++) {
+        body = stream_bytes(GUINT32_FROM_LE(length[i]));
+        if (!body)
+            return FALSE;
+        g_ptr_array_add(bodies, body);
     }
-    g_handling = FALSE;
+    return TRUE;
 }
 
-static const struct kodi_bridge_manager_v1_listener bridge_listener = {
-    bridge_body,
-    bridge_message
-};
+static gboolean frame_read(GBytes **envelope, GPtrArray *bodies)
+{
+    guint32 fixed[KW_FRAME_FIXED];
+    gboolean complete;
+    GBytes *lengths;
+    guint32 count;
+    gsize size;
+
+    if (!stream_read(fixed, sizeof(fixed)))
+        return FALSE;
+    count = GUINT32_FROM_LE(fixed[KW_FRAME_BODY_COUNT]);
+    if (!g_size_checked_mul(&size, count, sizeof(guint32)))
+        return FALSE;
+    lengths = stream_bytes(size);
+    if (!lengths)
+        return FALSE;
+    *envelope = stream_bytes(GUINT32_FROM_LE(fixed[KW_FRAME_ENVELOPE_LENGTH]));
+    complete = *envelope && frame_bodies_read(lengths, count, bodies);
+    g_bytes_unref(lengths);
+    return complete;
+}
+
+static gboolean channel_readable(gint fd, GIOCondition condition, gpointer data)
+{
+    GBytes *envelope = NULL;
+    GPtrArray *bodies;
+
+    (void)fd;
+    (void)condition;
+    (void)data;
+    bodies = g_ptr_array_new_with_free_func((GDestroyNotify)g_bytes_unref);
+    if (!frame_read(&envelope, bodies))
+        channel_end("cannot read a message of Kodi");
+    message_handle(envelope, bodies);
+    g_bytes_unref(envelope);
+    g_ptr_array_unref(bodies);
+    return G_SOURCE_CONTINUE;
+}
 
 static void registry_global(void *data, struct wl_registry *registry, uint32_t name,
     const char *interface, uint32_t version)
@@ -401,7 +427,6 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
         return;
     g_bridge = wl_registry_bind(registry, name, &kodi_bridge_manager_v1_interface, 1);
     g_bridge_name = name;
-    kodi_bridge_manager_v1_add_listener(g_bridge, &bridge_listener, NULL);
 }
 
 static void registry_global_remove(void *data, struct wl_registry *registry, uint32_t name)
@@ -419,7 +444,7 @@ static const struct wl_registry_listener registry_listener = {
     registry_global_remove
 };
 
-gboolean kw_channel_bind(struct wl_display *display, const KWOperation *ops, gsize n_ops)
+gboolean kw_channel_bind(struct wl_display *display, int fd, const KWOperation *ops, gsize n_ops)
 {
     struct wl_registry *registry;
 
@@ -427,18 +452,24 @@ gboolean kw_channel_bind(struct wl_display *display, const KWOperation *ops, gsi
     g_ops = ops;
     g_n_ops = n_ops;
     g_context = jsc_context_new();
-    g_incoming = g_ptr_array_new_with_free_func((GDestroyNotify)g_bytes_unref);
 
     registry = wl_display_get_registry(display);
     wl_registry_add_listener(registry, &registry_listener, NULL);
     wl_display_roundtrip(display);
-    return g_bridge != NULL;
+    if (!g_bridge)
+        return FALSE;
+
+    g_channel = fd;
+    g_unix_fd_add(fd, G_IO_IN | G_IO_HUP | G_IO_ERR, channel_readable, NULL);
+    return TRUE;
 }
 
 void kw_channel_ready(void)
 {
-    kodi_bridge_manager_v1_ready(g_bridge);
-    wl_display_flush(g_wl_display);
+    JSCValue *body = kw_channel_object();
+
+    kw_channel_event("engine.ready", body, NULL);
+    g_object_unref(body);
 }
 
 struct kodi_bridge_view_v1 *kw_channel_create_view(guint view, struct wl_surface *surface)
