@@ -157,7 +157,7 @@ static guint8 position_to_wire(GstAudioChannelPosition position)
     }
 }
 
-static gboolean receive_hello_reply(GstKodiAudioSink *self)
+static int receive_hello_reply(GstKodiAudioSink *self)
 {
     char control[CMSG_SPACE(2 * sizeof(int))];
     struct kodi_web_audio_hello_reply reply;
@@ -165,7 +165,9 @@ static gboolean receive_hello_reply(GstKodiAudioSink *self)
     struct msghdr msg;
     struct iovec iov;
     void *shared;
+    gssize len;
     int fds[2];
+    int error;
 
     iov.iov_base = &reply;
     iov.iov_len = sizeof(reply);
@@ -175,24 +177,29 @@ static gboolean receive_hello_reply(GstKodiAudioSink *self)
     msg.msg_control = control;
     msg.msg_controllen = sizeof(control);
 
-    if (recvmsg(self->fd, &msg, MSG_CMSG_CLOEXEC) != sizeof(reply) ||
-        reply.type != KODI_WEB_AUDIO_HELLO_REPLY ||
+    len = recvmsg(self->fd, &msg, MSG_CMSG_CLOEXEC);
+    if (len < 0)
+        return errno;
+    if (!len)
+        return ECONNRESET;
+    if (len != sizeof(reply) || reply.type != KODI_WEB_AUDIO_HELLO_REPLY ||
         reply.version != KODI_WEB_AUDIO_VERSION)
-        return FALSE;
+        return EPROTO;
 
     cmsg = CMSG_FIRSTHDR(&msg);
     if (!cmsg || cmsg->cmsg_level != SOL_SOCKET ||
         cmsg->cmsg_type != SCM_RIGHTS ||
         cmsg->cmsg_len != CMSG_LEN(sizeof(fds)))
-        return FALSE;
+        return EPROTO;
     memcpy(fds, CMSG_DATA(cmsg), sizeof(fds));
 
     shared = mmap(NULL, sizeof(*self->shared), PROT_READ | PROT_WRITE,
         MAP_SHARED, fds[0], 0);
+    error = errno;
     close(fds[0]);
     if (shared == MAP_FAILED) {
         close(fds[1]);
-        return FALSE;
+        return error;
     }
 
     self->shared = shared;
@@ -201,7 +208,18 @@ static gboolean receive_hello_reply(GstKodiAudioSink *self)
     self->pcm_count = MIN(reply.pcm_count, KODI_WEB_AUDIO_MAX_PCM);
     memcpy(self->passthrough, reply.passthrough, sizeof(self->passthrough));
     self->max_channels = MIN(reply.max_channels, KODI_WEB_AUDIO_MAX_CHANNELS);
-    return TRUE;
+    return 0;
+}
+
+static int hello_send(GstKodiAudioSink *self)
+{
+    struct kodi_web_audio_hello hello = { KODI_WEB_AUDIO_HELLO, KODI_WEB_AUDIO_VERSION };
+    gssize len;
+
+    len = send(self->fd, &hello, sizeof(hello), MSG_NOSIGNAL);
+    if (len < 0)
+        return errno;
+    return len == sizeof(hello) ? 0 : EIO;
 }
 
 static void connection_close(GstKodiAudioSink *self)
@@ -223,23 +241,25 @@ static void connection_close(GstKodiAudioSink *self)
     self->max_channels = 0;
 }
 
-static gboolean connection_open(GstKodiAudioSink *self, const char *path)
+static int connection_open(GstKodiAudioSink *self, const char *path)
 {
-    struct kodi_web_audio_hello hello;
     struct sockaddr_un addr;
+    int error;
 
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strcpy(addr.sun_path, path);
-    hello.type = KODI_WEB_AUDIO_HELLO;
-    hello.version = KODI_WEB_AUDIO_VERSION;
 
     self->fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (self->fd < 0)
+        return errno;
     self->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    return self->fd >= 0 && self->wake_fd >= 0 &&
-        connect(self->fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
-        send(self->fd, &hello, sizeof(hello), MSG_NOSIGNAL) == sizeof(hello) &&
-        receive_hello_reply(self);
+    if (self->wake_fd < 0)
+        return errno;
+    if (connect(self->fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
+        return errno;
+    error = hello_send(self);
+    return error ? error : receive_hello_reply(self);
 }
 
 static gboolean gst_kodi_audio_sink_open(GstAudioSink *sink)
@@ -247,6 +267,7 @@ static gboolean gst_kodi_audio_sink_open(GstAudioSink *sink)
     GstKodiAudioSink *self = GST_KODI_AUDIO_SINK(sink);
     const char *path = g_getenv(KODI_WEB_AUDIO_ENV);
     struct sockaddr_un addr;
+    int error;
 
     if (!path || strlen(path) >= sizeof(addr.sun_path)) {
         GST_ELEMENT_ERROR(self, RESOURCE, NOT_FOUND, (NULL),
@@ -254,9 +275,10 @@ static gboolean gst_kodi_audio_sink_open(GstAudioSink *sink)
         return FALSE;
     }
 
-    if (!connection_open(self, path)) {
+    error = connection_open(self, path);
+    if (error) {
         GST_ELEMENT_ERROR(self, RESOURCE, OPEN_WRITE, (NULL),
-            ("cannot reach Kodi's audio at %s: %s", path, g_strerror(errno)));
+            ("cannot reach Kodi's audio at %s: %s", path, g_strerror(error)));
         connection_close(self);
         return FALSE;
     }
