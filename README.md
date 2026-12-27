@@ -23,6 +23,10 @@ Kodi drives its pages over the web channel, one frame per message
 The views of a storage profile share its network session; a view that
 names no profile gets `default`, which keeps nothing across runs.
 
+The program exits with status 0 when Kodi stops it (`SIGTERM`) and with a
+failure status when it cannot start or loses Kodi. Kodi logs the status
+and acts the same for every value.
+
 Build and install it from the `kodi-web-views` branch:
 
 ```
@@ -90,7 +94,8 @@ where Kodi offers no audio socket, GStreamer plays a page's audio on the
 system's audio device; without `kodivideosink`, or where Kodi offers no
 video socket, the engine draws the video with GL. `kodivideosink` names its
 page to Kodi when it connects and `kodi-webview` reports each view's
-identifier (`view.video`), so Kodi tells the views' video apart.
+identifier (`view.video`), so Kodi tells the views' video apart. A page's
+media whose view Kodi cannot identify is shown without Kodi's video layer.
 
 Where the Widevine CDM only loads with a library preloaded, as on musl with
 gcompat's `libgcompat-ifunc.so.0`, name it in `WIDEVINE_PRELOAD` when building:
