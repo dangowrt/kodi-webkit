@@ -3247,15 +3247,31 @@ typedef struct {
 /* one per run; a late answer still finds it */
 static KWProbe g_probe;
 
+/* The product token and its comment, as WebKit's own user agent carries them. */
+static char *engine_product(void)
+{
+    WebKitSettings *settings = webkit_settings_new();
+    const char *user_agent = webkit_settings_get_user_agent(settings);
+    const char *start = user_agent ? strstr(user_agent, "AppleWebKit/") : NULL;
+    const char *end = start ? strchr(start, ')') : NULL;
+    char *product = end ? g_strndup(start, end - start + 1) : NULL;
+
+    g_object_unref(settings);
+    return product;
+}
+
 static void abilities_report(gboolean encrypted_media, gboolean cdm_from_kodi)
 {
     gboolean uplink = session_property_exists("uplink");
     JSCValue *body = kw_channel_object();
+    char *product = engine_product();
     char *engine;
 
     engine = g_strdup_printf("WPE WebKit %u.%u.%u", webkit_get_major_version(),
                              webkit_get_minor_version(), webkit_get_micro_version());
     kw_channel_set_string(body, "engine", engine);
+    if (product)
+        kw_channel_set_string(body, "product", product);
     kw_channel_set_boolean(body, "encryptedMedia", encrypted_media);
     kw_channel_set_boolean(body, "cdmFromKodi", cdm_from_kodi);
     kw_channel_set_boolean(body, "uplink", uplink);
@@ -3269,6 +3285,7 @@ static void abilities_report(gboolean encrypted_media, gboolean cdm_from_kodi)
               uplink ? "yes" : "no", g_audio_to_kodi ? "yes" : "no",
               g_video_plane ? "yes" : "no");
     g_free(engine);
+    g_free(product);
     kw_channel_ready();
 }
 
