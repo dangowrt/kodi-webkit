@@ -217,7 +217,7 @@ static int hello_send(GstKodiVideoSink *self)
     gssize len;
     char *id;
 
-    id = self->page_id ? g_strdup_printf("%" G_GUINT64_FORMAT, self->page_id) : g_strdup("");
+    id = g_strdup_printf("%" G_GUINT64_FORMAT, self->page_id);
     size = strlen(id);
     length = (guint32)size;
     memset(&msg, 0, sizeof(msg));
@@ -289,6 +289,11 @@ static gboolean gst_kodi_video_sink_start(GstBaseSink *bsink)
     const char *path = g_getenv(KODI_WEB_VIDEO_ENV);
     struct sockaddr_un addr;
     int error;
+
+    if (!self->page_id) {
+        GST_WARNING_OBJECT(self, "no page id, not connecting to Kodi's video");
+        return FALSE;
+    }
 
     if (!path || strlen(path) >= sizeof(addr.sun_path)) {
         GST_ELEMENT_ERROR(self, RESOURCE, NOT_FOUND, (NULL),
