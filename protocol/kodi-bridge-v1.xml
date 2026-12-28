@@ -24,16 +24,14 @@
     DEALINGS IN THE SOFTWARE.
   </copyright>
 
-  <description summary="the views of a web engine a compositor hosts">
+  <description summary="view bindings between a compositor and its web engine">
     This protocol connects a compositor with a web engine that it hosts as
     one of its clients. The compositor spawns the engine itself and the
     engine connects over an inherited socket. The engine is the Wayland
     client.
 
-    What the compositor asks of the engine and what the engine reports
-    travel as messages on a connection of their own; their format is
-    agreed between the compositor and the engine. The protocol binds a
-    view, as the messages name it, to the surface the view draws into.
+    The protocol binds a view, as the channel names it, to the surface the
+    view draws into.
 
     Warning! The protocol described in this file is experimental and
     backward incompatible changes may be made. Backward compatible changes
@@ -43,10 +41,7 @@
   </description>
 
   <interface name="kodi_bridge_manager_v1" version="1">
-    <description summary="binds the engine's views to their surfaces">
-      The global through which the engine joins the compositor. An engine
-      binds it once.
-    </description>
+    <description summary="the engine's view bindings to the compositor"/>
 
     <enum name="error">
       <entry name="invalid_view" value="0"
@@ -72,6 +67,7 @@
       <arg name="surface" type="object" interface="wl_surface"
            summary="the surface the view draws into"/>
     </request>
+
   </interface>
 
   <interface name="kodi_bridge_view_v1" version="1">
