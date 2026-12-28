@@ -47,12 +47,18 @@
  * HELLO until they are free, and then offers the formats, or until it no
  * longer frees them, and then offers none.
  *
- * One sink at a time holds the display plane: the first to say HELLO while
- * Kodi accepts frames, from that HELLO until its connection closes. A sink
- * that says HELLO meanwhile is offered no format, and Kodi releases every
- * frame of such a sink without showing it; its video is shown by other
- * means. Once the holder's connection has closed, the next sink to say HELLO
- * while Kodi accepts frames holds the plane.
+ * The engine chooses an opaque string for each view and reports it as the
+ * videoId member of the channel's view.video event. Kodi compares identifiers
+ * for equality and never parses them. The video socket identifies a view; it
+ * does not authenticate the sink.
+ *
+ * One sink at a time holds the display plane: the first sink of a view holding
+ * Kodi's video layer to say HELLO while Kodi accepts frames, until its
+ * connection closes or the view's identifier changes. A sink that says HELLO
+ * meanwhile is offered no format, and Kodi releases every frame of such a sink
+ * without showing it; its video is shown by other means. Once the holder's
+ * connection has closed, the next sink to hold the plane is a sink of the view
+ * holding Kodi's video layer that says HELLO while Kodi accepts frames.
  */
 
 #ifndef KODI_WEB_VIDEO_H
