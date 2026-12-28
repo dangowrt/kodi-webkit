@@ -112,6 +112,13 @@ as `v4l2codecs`. The list OpenWrt's package depends on is in section 3 of
 Kodi's Linux notes
 (<https://github.com/dangowrt/xbmc/blob/kodi-web-views/docs/web-views/README.Linux.md>).
 
+WPE WebKit's sandbox makes `/var/run` and `/var/tmp` links to its own `/run`
+and `/tmp`, so `XDG_RUNTIME_DIR` lies outside those two paths, as does Kodi's
+temp directory where `XDG_RUNTIME_DIR` is unset. Where a session bus is
+present, xdg-dbus-proxy may print "Error writing credentials to socket:
+Broken pipe" when a page starts: a D-Bus peer closed its connection, and the
+page loads as usual.
+
 ## WPE WebKit, released or patched
 
 `kodi-webview` runs on WPE WebKit as released and on WPE WebKit with the
