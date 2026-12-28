@@ -60,7 +60,20 @@ names no profile gets `default`, which keeps nothing across runs.
 
 ## Building and installing
 
-Build and install it from the `kodi-web-views` branch:
+WPE WebKit comes first, so that `pkg-config` finds `wpe-webkit-2.0`. Where
+the system has no WPE WebKit built with the options below, build and
+install the `kodi-web-views` branch of <https://github.com/dangowrt/WebKit>
+with the `cmake` command of section 2 of Kodi's Linux notes
+(<https://github.com/dangowrt/xbmc/blob/kodi-web-views/docs/web-views/README.Linux.md#2-build>):
+
+```
+git clone --depth 1 -b kodi-web-views https://github.com/dangowrt/WebKit.git
+cmake -S WebKit -B build-webkit -G Ninja -DPORT=WPE ...
+cmake --build build-webkit
+cmake --install build-webkit
+```
+
+Then build and install `kodi-webview` from the `kodi-web-views` branch:
 
 ```
 git clone -b kodi-web-views https://github.com/dangowrt/kodi-webkit.git
