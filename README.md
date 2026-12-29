@@ -38,13 +38,15 @@ file lists what the client does on each part of it.
     `navigation.reload` and `navigation.stop` (`view`); `profile.clear`
     (`profile`) and `engine.layoutDirection` (`rightToLeft`).
   - The client to Kodi: `navigation.url` (`view`, `url`),
-    `navigation.title` (`view`, `title`), `navigation.progress` (`view`,
-    `percent`), `navigation.state` (`view`, `canGoBack`, `canGoForward`),
-    `navigation.error` (`view`, `code`, `message`), `view.favicon`
-    (`view`, `width`, `height`, `stride`, `pixels`, premultiplied
-    ARGB8888), `view.exit` (`view`), `view.video` (`view`, `videoId`),
-    `media.state` (`view`, `video`, `audio`, `paused`), `filter.progress`
-    (`name`, `stage`, `done`, `total`) and `profile.cleared` (`profile`).
+    `navigation.title` (`view`, `title`), `navigation.state` (`view`,
+    `canGoBack`, `canGoForward`), `view.exit` (`view`), `view.video`
+    (`view`, `videoId`), `media.state` (`view`, `video`, `audio`,
+    `paused`), `filter.progress` (`name`, `stage`, `done`, `total`) and
+    `profile.cleared` (`profile`).
+
+  The client keeps every field it sends within the bound Kodi sets for it
+  in `xbmc/web/WebInputLimits.h` (`bounds.h`), and answers a request that
+  a page supplies past a bound itself, as Kodi would.
 - **Sockets.** `kodiaudiosink` plays a page's audio through Kodi's
   audio socket (`kodi-web-audio`), `kodivideosink` hands its decoded
   frames to Kodi's video socket (`kodi-web-video`, version 2), whose

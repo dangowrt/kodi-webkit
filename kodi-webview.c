@@ -47,6 +47,7 @@
 #include <wpe/headless/wpe-headless.h>
 #include <wpe/wayland/wpe-wayland.h>
 
+#include "bounds.h"
 #include "channel.h"
 #include "kodi-bridge-v1-client-protocol.h"
 #include "protocol/kodi-web-audio.h"
@@ -181,7 +182,6 @@ typedef struct {
     GHashTable *media_frames;
     gboolean playing_audio;
     guint media_sent;
-    char *last_favicon_hash;        /* sha256 of the last favicon sent        */
 
     guint viewport_width;           /* CSS viewport the page is written for   */
     guint viewport_height;
@@ -261,16 +261,6 @@ static void on_notify_page_id(WebKitWebView *view, GParamSpec *pspec, gpointer u
     (void)view;
     (void)pspec;
     view_video_send(user_data);
-}
-
-static void view_error(KWView *v, const char *code, const char *message)
-{
-    JSCValue *body = kw_channel_view_object(v->view);
-
-    kw_channel_set_string(body, "code", code);
-    kw_channel_set_string(body, "message", message);
-    kw_channel_event("navigation.error", body, NULL);
-    g_object_unref(body);
 }
 
 /* ------------------------------------------------------------------ */
@@ -451,67 +441,6 @@ static gboolean ua_is_valid(const char *s)
     return depth == 0;
 }
 
-/* ------------------------------------------------------------------ */
-/* Favicon                                                             */
-/* ------------------------------------------------------------------ */
-
-/*
- * WebKitImage pixels are premultiplied 32-bit ARGB (Skia kBGRA_8888, i.e.
- * cairo ARGB32 layout): byte order B,G,R,A on little-endian, the layout of
- * DRM_FORMAT_ARGB8888, which view.favicon carries.
- *
- * Ownership: `bytes` is borrowed. webkit_image_as_bytes() is (transfer none)
- * (it returns the WebKitImage's own GBytes), and webkit_image_list_get() is
- * (transfer none) (the list owns the image). We therefore never unref either.
- */
-static void send_favicon(KWView *v, WebKitImage *image, GBytes *bytes)
-{
-    guint stride = webkit_image_get_stride(image);
-    int height = webkit_image_get_height(image);
-    int width = webkit_image_get_width(image);
-    GPtrArray *bodies = NULL;
-    const guint8 *src;
-    gsize src_len = 0;
-    size_t min_src;
-    JSCValue *body;
-    guint8 *pixels;
-    size_t size;
-
-    if (width <= 0 || height <= 0 || stride < (guint)width * 4) {
-        g_message("favicon: %s send aborted: bad geometry %dx%d stride %u",
-            v->profile, width, height, stride);
-        return;
-    }
-
-    /*
-     * webkit_image_as_bytes() returns Skia's SkPixmap::computeByteSize(), which
-     * is (height-1)*stride + width*4, i.e. the last row is not padded. Kodi
-     * addresses every row at row*stride, so the body holds stride*height bytes,
-     * the source at least the computed minimum, and the trailing pad of the
-     * last row stays zero.
-     */
-    src = g_bytes_get_data(bytes, &src_len);
-    size = (size_t)stride * (size_t)height;
-    min_src = (size_t)(height - 1) * stride + (size_t)width * 4;
-    if (!src || src_len < min_src || src_len > size) {
-        g_message("favicon: %s send aborted: %zu bytes of pixels, %zu to %zu expected",
-            v->profile, (size_t)src_len, min_src, size);
-        return;
-    }
-    pixels = g_malloc0(size);
-    memcpy(pixels, src, src_len);
-
-    body = kw_channel_view_object(v->view);
-    kw_channel_set_number(body, "width", width);
-    kw_channel_set_number(body, "height", height);
-    kw_channel_set_number(body, "stride", stride);
-    kw_channel_set_body(body, "pixels", &bodies, g_bytes_new_take(pixels, size));
-    kw_channel_event("view.favicon", body, bodies);
-    g_object_unref(body);
-    g_ptr_array_unref(bodies);
-    g_message("favicon: %s sent %dx%d stride %u", v->profile, width, height, stride);
-}
-
 #define KW_URI_UNPARSABLE "(unparsable URI)"
 
 static char *uri_for_log(const char *uri)
@@ -534,51 +463,6 @@ static char *uri_for_log(const char *uri)
     return text;
 }
 
-static void favicon_list_send(KWView *v, WebKitImageList *list)
-{
-    const guchar *data;
-    WebKitImage *image;
-    gsize len = 0;
-    GBytes *bytes;
-    char *hash;
-    char *uri;
-    gsize n;
-
-    n = list ? webkit_image_list_get_length(list) : 0;
-    if (!n)
-        return;
-    image = webkit_image_list_get(list, 0);
-    bytes = webkit_image_as_bytes(image);
-    if (!bytes)
-        return;
-    data = g_bytes_get_data(bytes, &len);
-    hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256, data, len);
-    uri = uri_for_log(webkit_web_view_get_uri(v->web_view));
-    if (!g_strcmp0(hash, v->last_favicon_hash)) {
-        g_message("favicon: %s %s -> %zu icon(s), unchanged %dx%d", v->profile, uri, (size_t)n,
-                  webkit_image_get_width(image), webkit_image_get_height(image));
-        g_free(hash);
-        g_free(uri);
-        return;
-    }
-    g_free(v->last_favicon_hash);
-    v->last_favicon_hash = hash;
-    g_message("favicon: %s %s -> %zu icon(s), sending %dx%d", v->profile, uri, (size_t)n,
-              webkit_image_get_width(image), webkit_image_get_height(image));
-    g_free(uri);
-    send_favicon(v, image, bytes);
-}
-
-/* Icon loads cancelled by a navigation notify under the provisional URI. */
-static void on_notify_page_icons(WebKitWebView *view, GParamSpec *pspec, gpointer user_data)
-{
-    KWView *v = user_data;
-
-    if (v->load_provisional)
-        return;
-    favicon_list_send(v, webkit_web_view_get_page_icons(view));
-}
-
 /* ------------------------------------------------------------------ */
 /* WebKit signals -> protocol requests                                 */
 /* ------------------------------------------------------------------ */
@@ -587,7 +471,7 @@ static void view_url_event(KWView *v, const char *op, const char *url)
 {
     JSCValue *body = kw_channel_view_object(v->view);
 
-    kw_channel_set_string(body, "url", url);
+    kw_channel_set_string(body, "url", kw_url_bounded(url));
     kw_channel_event(op, body, NULL);
     g_object_unref(body);
 }
@@ -779,6 +663,10 @@ static gboolean on_script_dialog(WebKitWebView *view, WebKitScriptDialog *dialog
     text = webkit_script_dialog_prompt_get_default_text(dialog);
     if (!text)
         text = "";
+    if (!kw_page_request_within(text)) {
+        webkit_script_dialog_prompt_set_text(dialog, "");
+        return TRUE;
+    }
     body = kw_channel_view_object(v->view);
     kw_channel_set_body(body, "body", &bodies, g_bytes_new(text, strlen(text)));
     id = g_new(gint64, 1);
@@ -806,7 +694,7 @@ static void on_close(WebKitWebView *view, gpointer user_data)
 
 static void on_notify_title(WebKitWebView *view, GParamSpec *pspec, gpointer user_data)
 {
-    const char *title = webkit_web_view_get_title(view);
+    char *title = kw_title_bounded(webkit_web_view_get_title(view));
     KWView *v = user_data;
     JSCValue *body;
 
@@ -815,19 +703,7 @@ static void on_notify_title(WebKitWebView *view, GParamSpec *pspec, gpointer use
     kw_channel_set_string(body, "title", title);
     kw_channel_event("navigation.title", body, NULL);
     g_object_unref(body);
-}
-
-static void on_notify_progress(WebKitWebView *view, GParamSpec *pspec, gpointer user_data)
-{
-    double progress = webkit_web_view_get_estimated_load_progress(view);
-    KWView *v = user_data;
-    JSCValue *body;
-
-    (void)pspec;
-    body = kw_channel_view_object(v->view);
-    kw_channel_set_number(body, "percent", (guint)(progress * 100.0));
-    kw_channel_event("navigation.progress", body, NULL);
-    g_object_unref(body);
+    g_free(title);
 }
 
 /* The engine's error page for a failed load commits under the failing URI. */
@@ -947,7 +823,6 @@ static gboolean on_load_failed(WebKitWebView *view, WebKitLoadEvent event,
     }
 
     message = (error && error->message) ? error->message : "load failed";
-    view_error(v, "loadFailed", message);
 
     /* no error page for these, as in the engine's own handler */
     if (g_error_matches(error, WEBKIT_MEDIA_ERROR, WEBKIT_MEDIA_ERROR_WILL_HANDLE_LOAD) ||
@@ -966,7 +841,7 @@ static gboolean on_load_failed_tls(WebKitWebView *view, const char *failing_uri,
     (void)failing_uri;
     (void)certificate;
     (void)errors;
-    view_error(user_data, "tlsFailed", "TLS handshake or certificate check failed");
+    (void)user_data;
     return TRUE;    /* handled: do not also emit a generic load_failed */
 }
 
@@ -1007,19 +882,14 @@ static void on_web_process_terminated(WebKitWebView *view,
     WebKitWebProcessTerminationReason reason, gpointer user_data)
 {
     KWView *v = user_data;
-    const char *text = "web process terminated";
-    switch (reason) {
-    case WEBKIT_WEB_PROCESS_CRASHED:                text = "web process crashed"; break;
-    case WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT:  text = "web process exceeded memory limit"; break;
-    default:                                        break;
-    }
 
+    (void)reason;
     /*
-     * Exactly one error(engine_crashed) per crash episode. This signal can
-     * arrive more than once for a single crash; crash_recovering gates the
-     * single emission. A second termination is only a genuine re-crash if the
-     * recovery load has actually started (reload_started); a duplicate that
-     * arrives before the reload begins is ignored so recovery is not aborted.
+     * This signal can arrive more than once for a single crash;
+     * crash_recovering gates the recovery. A second termination is only a
+     * genuine re-crash if the recovery load has actually started
+     * (reload_started); a duplicate that arrives before the reload begins is
+     * ignored so recovery is not aborted.
      */
     if (v->crash_recovering) {
         if (v->reload_started) {
@@ -1033,7 +903,6 @@ static void on_web_process_terminated(WebKitWebView *view,
 
     v->crash_recovering = TRUE;
     v->reload_started = FALSE;
-    view_error(v, "engineCrashed", text);
     g_hash_table_remove_all(v->media_frames);
     v->playing_audio = FALSE;
     media_state_send(v, FALSE);
@@ -1093,11 +962,23 @@ static char *cookie_header(GList *cookies)
     return g_string_free(header, FALSE);
 }
 
+static void document_request_pass(KWDocumentRequest *r)
+{
+    webkit_policy_decision_use(r->decision);
+    document_request_free(r);
+}
+
 static void document_request_send(KWView *v, KWDocumentRequest *r, const char *cookies)
 {
-    JSCValue *body = kw_channel_view_object(v->view);
-    gint64 *id = g_new(gint64, 1);
+    JSCValue *body;
+    gint64 *id;
 
+    if (!kw_document_request_within(r->url, r->mime_type, cookies)) {
+        document_request_pass(r);
+        return;
+    }
+    body = kw_channel_view_object(v->view);
+    id = g_new(gint64, 1);
     kw_channel_set_string(body, "url", r->url);
     kw_channel_set_string(body, "mimeType", r->mime_type);
     kw_channel_set_string(body, "cookies", cookies);
@@ -1293,10 +1174,7 @@ static void view_config_fail(KWView *v, const char *what)
 {
     g_warning("view %s: %s", v->profile, what);
     g_clear_pointer(&v->pending_url, g_free);
-    if (v->config_failed)
-        return;
     v->config_failed = TRUE;
-    view_error(v, "configFailed", what);
 }
 
 static gboolean view_filter_shared(KWView *v, const char *key, const char *id)
@@ -2106,17 +1984,18 @@ static void on_scheme_request(WebKitURISchemeRequest *request, gpointer user_dat
 {
     WebKitWebView *web_view = webkit_uri_scheme_request_get_web_view(request);
     const char *scheme = webkit_uri_scheme_request_get_scheme(request);
+    const char *url = webkit_uri_scheme_request_get_uri(request);
     KWView *v = view_of_web_view(web_view);
     JSCValue *body;
     gint64 *id;
 
     (void)user_data;
-    if (!v || !v->binding || !view_owns_scheme(v, scheme)) {
+    if (!v || !v->binding || !view_owns_scheme(v, scheme) || !kw_url_within(url)) {
         resource_request_fail(g_object_ref(request));
         return;
     }
     body = kw_channel_view_object(v->view);
-    kw_channel_set_string(body, "url", webkit_uri_scheme_request_get_uri(request));
+    kw_channel_set_string(body, "url", url);
     id = g_new(gint64, 1);
     *id = (gint64)kw_channel_request("channel.resource", body, NULL);
     g_hash_table_insert(v->resource_requests, id, g_object_ref(request));
@@ -2194,10 +2073,8 @@ static void view_setup_apply(KWView *v, JSCValue *setup, GPtrArray *bodies)
 static void view_url_load(KWView *v, const char *url)
 {
     v->exit_sent = FALSE;
-    if (v->config_failed) {
-        view_error(v, "configFailed", "the view's configuration could not be applied");
+    if (v->config_failed)
         return;
-    }
     if (v->pending) {
         g_free(v->pending_url);
         v->pending_url = g_strdup(url);
@@ -2257,7 +2134,6 @@ static void view_free(gpointer data)
     g_hash_table_destroy(v->lists_waiting);
     g_hash_table_destroy(v->media_frames);
     g_ptr_array_unref(v->load_headers);
-    g_free(v->last_favicon_hash);
     g_free(v->current_url);
     g_free(v->pending_url);
     g_free(v->failed_uri);
@@ -2439,7 +2315,6 @@ static WebKitNetworkSession *profile_session_acquire(const char *profile, const 
     char **why)
 {
     KWSession *s = g_hash_table_lookup(g_sessions, profile);
-    WebKitWebsiteDataManager *wdm;
     WebKitNetworkSession *session;
 
     if (s && strcmp(s->uplink, uplink)) {
@@ -2454,9 +2329,6 @@ static WebKitNetworkSession *profile_session_acquire(const char *profile, const 
     session = profile_session_create(profile, uplink, why);
     if (!session)
         return NULL;
-    /* website icons are off by default; the favicon database populates with them */
-    wdm = webkit_network_session_get_website_data_manager(session);
-    webkit_website_data_manager_set_favicons_enabled(wdm, TRUE);
 
     s = g_new0(KWSession, 1);
     s->session = session;
@@ -2616,9 +2488,6 @@ static void view_signals_connect(KWView *v)
 
     g_signal_connect(v->web_view, "notify::uri", G_CALLBACK(on_notify_uri), v);
     g_signal_connect(v->web_view, "notify::title", G_CALLBACK(on_notify_title), v);
-    g_signal_connect(v->web_view, "notify::page-icons", G_CALLBACK(on_notify_page_icons), v);
-    g_signal_connect(v->web_view, "notify::estimated-load-progress",
-        G_CALLBACK(on_notify_progress), v);
     g_signal_connect(v->web_view, "load-changed", G_CALLBACK(on_load_changed), v);
     g_signal_connect(v->web_view, "load-failed", G_CALLBACK(on_load_failed), v);
     g_signal_connect(v->web_view, "load-failed-with-tls-errors",
@@ -3074,7 +2943,6 @@ static void document_load(KWView *v, JSCValue *document, GPtrArray *bodies)
     kw_value_string(document, "charset", &load->charset);
     if (!content || !load->url || !load->mime_type ||
         !webkit_web_view_can_show_mime_type(v->web_view, load->mime_type)) {
-        view_error(v, "loadFailed", "Kodi's document has no body, URL or type the engine shows");
         document_load_free(load);
         return;
     }
@@ -3102,15 +2970,15 @@ static void op_channel_document(guint64 id, JSCValue *body, GPtrArray *bodies)
     g_free(stolen);
 
     document = kw_value_member(body, "document");
-    if (document) {
-        g_free(v->handed_url);
-        v->handed_url = g_strdup(r->url);
-        webkit_policy_decision_ignore(r->decision);
-        document_load(v, document, bodies);
-    } else {
-        webkit_policy_decision_use(r->decision);
+    if (!document) {
+        document_request_pass(r);
+        return;
     }
-    g_clear_object(&document);
+    g_free(v->handed_url);
+    v->handed_url = g_strdup(r->url);
+    webkit_policy_decision_ignore(r->decision);
+    document_load(v, document, bodies);
+    g_object_unref(document);
     document_request_free(r);
 }
 

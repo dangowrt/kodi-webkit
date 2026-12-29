@@ -28,16 +28,21 @@ VSINK_DEPS := gstreamer-1.0 gstreamer-video-1.0 gstreamer-allocators-1.0
 VSINK_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(VSINK_DEPS))
 VSINK_LIBS := $(shell $(PKG_CONFIG) --libs $(VSINK_DEPS))
 
+GLIB_DEPS := glib-2.0
+GLIB_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(GLIB_DEPS))
+GLIB_LIBS := $(shell $(PKG_CONFIG) --libs $(GLIB_DEPS))
+
 GENERATED := kodi-bridge-v1-client-protocol.h kodi-bridge-v1-protocol.c
 ADDON_ID := webengine.wpewebkit
 
 all: kodi-webview kodi-webview-filter libgstkodiaudiosink.so libgstkodivideosink.so addon/addon.xml
 
-kodi-webview: kodi-webview.o channel.o kodi-bridge-v1-protocol.o
-	$(CC) $(CFLAGS) -o $@ kodi-webview.o channel.o kodi-bridge-v1-protocol.o $(LDFLAGS) $(DEPS_LIBS)
+kodi-webview: kodi-webview.o channel.o bounds.o kodi-bridge-v1-protocol.o
+	$(CC) $(CFLAGS) -o $@ kodi-webview.o channel.o bounds.o kodi-bridge-v1-protocol.o \
+		$(LDFLAGS) $(DEPS_LIBS)
 
-kodi-webview.o: kodi-webview.c channel.h protocol/kodi-web-audio.h protocol/kodi-web-video.h \
-		$(GENERATED)
+kodi-webview.o: kodi-webview.c channel.h bounds.h protocol/kodi-web-audio.h \
+		protocol/kodi-web-video.h $(GENERATED)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPS_CFLAGS) -I. \
 		-DKW_FILTER_HELPER='"$(LIBEXECDIR)/kodi-webview-filter"' \
 		-DKW_SCRIPT_DIR='"$(SCRIPTDIR)"' \
@@ -46,6 +51,18 @@ kodi-webview.o: kodi-webview.c channel.h protocol/kodi-web-audio.h protocol/kodi
 
 channel.o: channel.c channel.h $(GENERATED)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPS_CFLAGS) -I. -c -o $@ channel.c
+
+bounds.o: bounds.c bounds.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(GLIB_CFLAGS) -c -o $@ bounds.c
+
+test-bounds: test-bounds.o bounds.o
+	$(CC) $(CFLAGS) -o $@ test-bounds.o bounds.o $(LDFLAGS) $(GLIB_LIBS)
+
+test-bounds.o: test-bounds.c bounds.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(GLIB_CFLAGS) -c -o $@ test-bounds.c
+
+check: test-bounds
+	./test-bounds
 
 kodi-bridge-v1-protocol.o: kodi-bridge-v1-protocol.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPS_CFLAGS) -I. -c -o $@ kodi-bridge-v1-protocol.c
@@ -88,6 +105,6 @@ install: all
 
 clean:
 	rm -f kodi-webview kodi-webview-filter libgstkodiaudiosink.so libgstkodivideosink.so $(GENERATED) *.o \
-		addon/addon.xml
+		addon/addon.xml test-bounds
 
-.PHONY: all install clean
+.PHONY: all check install clean

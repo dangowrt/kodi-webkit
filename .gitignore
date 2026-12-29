@@ -1,4 +1,5 @@
 kodi-webview
+test-bounds
 kodi-bridge-v1-client-protocol.h
 kodi-bridge-v1-protocol.c
 *.o
